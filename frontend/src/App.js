@@ -16,6 +16,8 @@ import Settings from './pages/Settings';
 import Campaigns from './pages/Campaigns';
 import ABTesting from './pages/ABTesting';
 import Workspaces from './pages/Workspaces';
+import ActivityFeed from './pages/ActivityFeed';
+import SendTimeOptimizer from './pages/SendTimeOptimizer';
 import './index.css';
 
 function ProtectedRoute({ children }) {
@@ -52,6 +54,8 @@ function App() {
           <Route path="/campaigns" element={<ProtectedRoute><Campaigns /></ProtectedRoute>} />
           <Route path="/ab-testing" element={<ProtectedRoute><ABTesting /></ProtectedRoute>} />
           <Route path="/workspaces" element={<ProtectedRoute><Workspaces /></ProtectedRoute>} />
+          <Route path="/activity" element={<ProtectedRoute><ActivityFeed /></ProtectedRoute>} />
+          <Route path="/send-time" element={<ProtectedRoute><SendTimeOptimizer /></ProtectedRoute>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </AuthProvider>

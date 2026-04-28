@@ -693,6 +693,7 @@ async def create_lead(input: LeadCreate, request: Request):
     lead_doc.pop("_id", None)
     # Notify
     await notifier.broadcast({"type": "lead_added", "message": f"New lead added: {input.name} ({input.company})", "lead_name": input.name, "company": input.company, "by": user["email"]})
+    await log_activity(user["email"], "created_lead", "lead", input.name, f"Company: {input.company}, Industry: {input.industry}")
     return lead_doc
 
 @api_router.put("/leads/{lead_id}/status")
@@ -758,6 +759,7 @@ async def create_outreach(input: OutreachCreate, request: Request):
 
     # Notify
     await notifier.broadcast({"type": "outreach_sent", "message": f"{input.channel.capitalize()} outreach sent to {lead['name']}", "channel": input.channel, "lead_name": lead["name"], "by": user["email"]})
+    await log_activity(user["email"], "sent_outreach", "outreach", lead["name"], f"Channel: {input.channel}")
     return outreach_doc
 
 # ═══════════════════════════════════════════
@@ -1327,6 +1329,255 @@ async def delete_ab_test(test_id: str, request: Request):
     require_role(user, "manager")
     await db.ab_tests.delete_one({"id": test_id})
     return {"message": "A/B test deleted"}
+
+# ═══════════════════════════════════════════
+# Activity Feed / Audit Log
+# ═══════════════════════════════════════════
+async def log_activity(user_email: str, action: str, entity_type: str, entity_name: str, details: str = ""):
+    """Log an activity to the audit trail."""
+    doc = {
+        "id": str(uuid.uuid4()),
+        "user_email": user_email,
+        "action": action,
+        "entity_type": entity_type,
+        "entity_name": entity_name,
+        "details": details,
+        "timestamp": datetime.now(timezone.utc).isoformat()
+    }
+    await db.activity_log.insert_one(doc)
+    return doc
+
+@api_router.get("/activity")
+async def get_activity_feed(request: Request, limit: int = 50, entity_type: Optional[str] = None):
+    await get_current_user(request)
+    query = {}
+    if entity_type:
+        query["entity_type"] = entity_type
+    activities = await db.activity_log.find(query, {"_id": 0}).sort("timestamp", -1).to_list(limit)
+    return activities
+
+@api_router.get("/activity/stats")
+async def get_activity_stats(request: Request):
+    await get_current_user(request)
+    now = datetime.now(timezone.utc)
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    week_start = (now - timedelta(days=7)).isoformat()
+    total = await db.activity_log.count_documents({})
+    today = await db.activity_log.count_documents({"timestamp": {"$gte": today_start}})
+    this_week = await db.activity_log.count_documents({"timestamp": {"$gte": week_start}})
+    # Top actors
+    pipeline = [
+        {"$group": {"_id": "$user_email", "count": {"$sum": 1}}},
+        {"$sort": {"count": -1}},
+        {"$limit": 5}
+    ]
+    top_users = await db.activity_log.aggregate(pipeline).to_list(5)
+    # Action breakdown
+    action_pipeline = [
+        {"$group": {"_id": "$action", "count": {"$sum": 1}}},
+        {"$sort": {"count": -1}}
+    ]
+    action_breakdown = await db.activity_log.aggregate(action_pipeline).to_list(20)
+    return {
+        "total": total, "today": today, "this_week": this_week,
+        "top_users": [{"email": u["_id"], "count": u["count"]} for u in top_users],
+        "action_breakdown": [{"action": a["_id"], "count": a["count"]} for a in action_breakdown]
+    }
+
+# ═══════════════════════════════════════════
+# Smart Send-Time Optimization
+# ═══════════════════════════════════════════
+@api_router.get("/send-time/analysis")
+async def get_send_time_analysis(request: Request):
+    """Analyze email tracking data to find optimal send times."""
+    await get_current_user(request)
+    emails = await db.emails.find({}, {"_id": 0}).to_list(5000)
+    # Analyze by hour of day
+    hour_stats = {}
+    for h in range(24):
+        hour_stats[h] = {"sent": 0, "opens": 0, "clicks": 0, "replies": 0}
+    for email in emails:
+        try:
+            sent_time = datetime.fromisoformat(email.get("sent_at", ""))
+            hour = sent_time.hour
+            hour_stats[hour]["sent"] += 1
+            hour_stats[hour]["opens"] += email.get("opens", 0)
+            hour_stats[hour]["clicks"] += email.get("clicks", 0)
+            hour_stats[hour]["replies"] += email.get("replies", 0)
+        except Exception:
+            pass
+    # Calculate rates and find best times
+    hour_data = []
+    for h, stats in hour_stats.items():
+        sent = max(stats["sent"], 1)
+        open_rate = round(stats["opens"] / sent * 100, 1)
+        click_rate = round(stats["clicks"] / sent * 100, 1)
+        reply_rate = round(stats["replies"] / sent * 100, 1)
+        score = round(open_rate * 0.4 + click_rate * 0.35 + reply_rate * 0.25, 1)
+        hour_data.append({"hour": h, "label": f"{h:02d}:00", "sent": stats["sent"], "opens": stats["opens"], "clicks": stats["clicks"], "replies": stats["replies"], "open_rate": open_rate, "click_rate": click_rate, "reply_rate": reply_rate, "engagement_score": score})
+    # Sort by score
+    best_hours = sorted(hour_data, key=lambda x: x["engagement_score"], reverse=True)
+    # Day of week analysis
+    day_stats = {}
+    day_names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    for d in range(7):
+        day_stats[d] = {"sent": 0, "opens": 0, "clicks": 0}
+    for email in emails:
+        try:
+            sent_time = datetime.fromisoformat(email.get("sent_at", ""))
+            day = sent_time.weekday()
+            day_stats[day]["sent"] += 1
+            day_stats[day]["opens"] += email.get("opens", 0)
+            day_stats[day]["clicks"] += email.get("clicks", 0)
+        except Exception:
+            pass
+    day_data = []
+    for d in range(7):
+        sent = max(day_stats[d]["sent"], 1)
+        day_data.append({"day": d, "name": day_names[d], "sent": day_stats[d]["sent"], "open_rate": round(day_stats[d]["opens"] / sent * 100, 1), "click_rate": round(day_stats[d]["clicks"] / sent * 100, 1)})
+    # Recommendations
+    top3_hours = best_hours[:3]
+    best_days = sorted(day_data, key=lambda x: x["open_rate"], reverse=True)[:3]
+    recommendations = []
+    if top3_hours:
+        recommendations.append(f"Best send times: {', '.join(h['label'] for h in top3_hours)}")
+    if best_days:
+        recommendations.append(f"Best days: {', '.join(d['name'] for d in best_days)}")
+    if len(emails) < 20:
+        recommendations.append("More email data needed for accurate predictions (currently only " + str(len(emails)) + " emails)")
+    return {
+        "total_emails_analyzed": len(emails),
+        "hourly_data": hour_data,
+        "daily_data": day_data,
+        "best_hours": top3_hours[:5],
+        "best_days": best_days,
+        "recommendations": recommendations
+    }
+
+@api_router.get("/send-time/lead/{lead_id}")
+async def get_lead_send_time(lead_id: str, request: Request):
+    """Get personalized send time recommendation for a specific lead."""
+    await get_current_user(request)
+    emails = await db.emails.find({"lead_id": lead_id}, {"_id": 0}).to_list(100)
+    if not emails:
+        return {"recommendation": "No email history for this lead. Use global best times.", "best_hour": 9, "best_day": "Tuesday"}
+    # Find when this lead engages
+    engaged_hours = []
+    for email in emails:
+        if email.get("opens", 0) > 0 or email.get("clicks", 0) > 0:
+            try:
+                sent_time = datetime.fromisoformat(email.get("sent_at", ""))
+                engaged_hours.append(sent_time.hour)
+            except Exception:
+                pass
+    if engaged_hours:
+        from collections import Counter
+        most_common = Counter(engaged_hours).most_common(1)[0]
+        return {"recommendation": f"This lead engages most at {most_common[0]:02d}:00", "best_hour": most_common[0], "best_day": "Based on engagement history", "engaged_hours": engaged_hours}
+    return {"recommendation": "Lead has not engaged yet. Try sending at 09:00 or 14:00.", "best_hour": 9, "best_day": "Tuesday"}
+
+# ═══════════════════════════════════════════
+# Advanced Reporting / Dashboard Export to PDF
+# ═══════════════════════════════════════════
+@api_router.post("/reports/generate")
+async def generate_report_pdf(request: Request):
+    """Generate a comprehensive analytics dashboard report as PDF."""
+    user = await get_current_user(request)
+    body = await request.json()
+    report_type = body.get("type", "overview")  # overview, leads, campaigns, outreach
+    # Gather data
+    total_leads = await db.leads.count_documents({})
+    total_outreach = await db.outreach.count_documents({})
+    total_emails = await db.emails.count_documents({})
+    converted = await db.leads.count_documents({"status": "converted"})
+    qualified = await db.leads.count_documents({"status": "qualified"})
+    total_campaigns = await db.campaigns.count_documents({})
+    total_ab_tests = await db.ab_tests.count_documents({})
+    conversion_rate = round((converted / max(total_leads, 1)) * 100, 1)
+    # Channel stats
+    channel_data = []
+    for ch in ["email", "linkedin", "whatsapp", "phone"]:
+        sent = await db.outreach.count_documents({"channel": ch})
+        responded = await db.outreach.count_documents({"channel": ch, "response": {"$ne": None}})
+        rate = round((responded / max(sent, 1)) * 100, 1)
+        channel_data.append({"channel": ch, "sent": sent, "response_rate": rate})
+    # Industry stats
+    industries = await db.leads.aggregate([
+        {"$group": {"_id": "$industry", "count": {"$sum": 1}, "converted": {"$sum": {"$cond": [{"$eq": ["$status", "converted"]}, 1, 0]}}}},
+        {"$project": {"name": "$_id", "count": 1, "converted": 1, "_id": 0}}
+    ]).to_list(20)
+    # Top leads
+    top_leads = await db.leads.find({}, {"_id": 0}).sort("score", -1).to_list(10)
+    # Generate PDF
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib.colors import HexColor
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import inch
+    from reportlab.lib.enums import TA_CENTER
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=letter, topMargin=0.5*inch, bottomMargin=0.5*inch, leftMargin=0.75*inch, rightMargin=0.75*inch)
+    styles = getSampleStyleSheet()
+    gold = HexColor('#d4a843')
+    dark = HexColor('#1a1a2e')
+    title_s = ParagraphStyle('T', parent=styles['Title'], fontSize=22, textColor=dark, spaceAfter=4, fontName='Helvetica-Bold')
+    sub_s = ParagraphStyle('S', parent=styles['Normal'], fontSize=11, textColor=HexColor('#555577'), spaceAfter=16)
+    h2_s = ParagraphStyle('H2', parent=styles['Heading2'], fontSize=15, textColor=dark, spaceBefore=16, spaceAfter=8, fontName='Helvetica-Bold')
+    body_s = ParagraphStyle('B', parent=styles['Normal'], fontSize=10, textColor=HexColor('#333344'), leading=14)
+    elements = []
+    # Header
+    hd = [['NEXTCORE AGENT', f'ANALYTICS REPORT - {report_type.upper()}']]
+    ht = Table(hd, colWidths=[3.5*inch, 3.5*inch])
+    ht.setStyle(TableStyle([('BACKGROUND', (0,0), (-1,-1), dark), ('TEXTCOLOR', (0,0), (0,0), gold), ('TEXTCOLOR', (1,0), (1,0), HexColor('#e8edf5')), ('FONTNAME', (0,0), (0,0), 'Helvetica-Bold'), ('FONTSIZE', (0,0), (0,0), 14), ('FONTSIZE', (1,0), (1,0), 10), ('ALIGN', (1,0), (1,0), 'RIGHT'), ('VALIGN', (0,0), (-1,-1), 'MIDDLE'), ('TOPPADDING', (0,0), (-1,-1), 12), ('BOTTOMPADDING', (0,0), (-1,-1), 12), ('LEFTPADDING', (0,0), (0,0), 15), ('RIGHTPADDING', (1,0), (1,0), 15)]))
+    elements.append(ht)
+    elements.append(Spacer(1, 15))
+    elements.append(Paragraph(f"Nextcore Agent - Dashboard Report", title_s))
+    elements.append(Paragraph(f"Generated on {datetime.now(timezone.utc).strftime('%B %d, %Y at %H:%M UTC')} by {user['email']}", sub_s))
+    # KPI Section
+    elements.append(Paragraph("Key Performance Indicators", h2_s))
+    kpi = [['Metric', 'Value'], ['Total Leads', str(total_leads)], ['Total Outreach', str(total_outreach)], ['Emails Sent', str(total_emails)], ['Converted Leads', str(converted)], ['Qualified Leads', str(qualified)], ['Conversion Rate', f'{conversion_rate}%'], ['Active Campaigns', str(total_campaigns)], ['A/B Tests', str(total_ab_tests)]]
+    kt = Table(kpi, colWidths=[3.5*inch, 3.5*inch])
+    kt.setStyle(TableStyle([('BACKGROUND', (0,0), (-1,0), gold), ('TEXTCOLOR', (0,0), (-1,0), dark), ('FONTNAME', (0,0), (-1,0), 'Helvetica-Bold'), ('FONTSIZE', (0,0), (-1,-1), 10), ('GRID', (0,0), (-1,-1), 0.5, HexColor('#ddddee')), ('ROWBACKGROUNDS', (0,1), (-1,-1), [HexColor('#ffffff'), HexColor('#f8f8fc')]), ('TOPPADDING', (0,0), (-1,-1), 7), ('BOTTOMPADDING', (0,0), (-1,-1), 7)]))
+    elements.append(kt)
+    elements.append(Spacer(1, 12))
+    # Channel Performance
+    elements.append(Paragraph("Channel Performance", h2_s))
+    ch_data = [['Channel', 'Sent', 'Response Rate']] + [[c["channel"].capitalize(), str(c["sent"]), f'{c["response_rate"]}%'] for c in channel_data]
+    ct = Table(ch_data, colWidths=[2.3*inch, 2.3*inch, 2.3*inch])
+    ct.setStyle(TableStyle([('BACKGROUND', (0,0), (-1,0), dark), ('TEXTCOLOR', (0,0), (-1,0), HexColor('#ffffff')), ('FONTNAME', (0,0), (-1,0), 'Helvetica-Bold'), ('FONTSIZE', (0,0), (-1,-1), 10), ('ALIGN', (1,0), (-1,-1), 'CENTER'), ('GRID', (0,0), (-1,-1), 0.5, HexColor('#ddddee')), ('TOPPADDING', (0,0), (-1,-1), 7), ('BOTTOMPADDING', (0,0), (-1,-1), 7)]))
+    elements.append(ct)
+    elements.append(Spacer(1, 12))
+    # Industry Breakdown
+    if industries:
+        elements.append(Paragraph("Industry Breakdown", h2_s))
+        ind_data = [['Industry', 'Leads', 'Converted']] + [[i["name"], str(i["count"]), str(i["converted"])] for i in industries]
+        it = Table(ind_data, colWidths=[2.3*inch, 2.3*inch, 2.3*inch])
+        it.setStyle(TableStyle([('BACKGROUND', (0,0), (-1,0), dark), ('TEXTCOLOR', (0,0), (-1,0), HexColor('#ffffff')), ('FONTNAME', (0,0), (-1,0), 'Helvetica-Bold'), ('FONTSIZE', (0,0), (-1,-1), 10), ('ALIGN', (1,0), (-1,-1), 'CENTER'), ('GRID', (0,0), (-1,-1), 0.5, HexColor('#ddddee')), ('TOPPADDING', (0,0), (-1,-1), 7), ('BOTTOMPADDING', (0,0), (-1,-1), 7)]))
+        elements.append(it)
+        elements.append(Spacer(1, 12))
+    # Top Leads
+    elements.append(Paragraph("Top 10 Leads by Score", h2_s))
+    tl_data = [['Name', 'Company', 'Industry', 'Score', 'Status']] + [[l["name"], l["company"], l["industry"], str(l["score"]), l["status"]] for l in top_leads]
+    tlt = Table(tl_data, colWidths=[1.5*inch, 1.5*inch, 1.3*inch, 1*inch, 1.2*inch])
+    tlt.setStyle(TableStyle([('BACKGROUND', (0,0), (-1,0), gold), ('TEXTCOLOR', (0,0), (-1,0), dark), ('FONTNAME', (0,0), (-1,0), 'Helvetica-Bold'), ('FONTSIZE', (0,0), (-1,-1), 9), ('GRID', (0,0), (-1,-1), 0.5, HexColor('#ddddee')), ('ROWBACKGROUNDS', (0,1), (-1,-1), [HexColor('#ffffff'), HexColor('#f8f8fc')]), ('TOPPADDING', (0,0), (-1,-1), 6), ('BOTTOMPADDING', (0,0), (-1,-1), 6)]))
+    elements.append(tlt)
+    # Footer
+    elements.append(Spacer(1, 25))
+    ft = Table([['Nextcore Agent - Multi-channel Outreach & Analytics Platform']], colWidths=[7*inch])
+    ft.setStyle(TableStyle([('BACKGROUND', (0,0), (-1,-1), HexColor('#f0f0f5')), ('TEXTCOLOR', (0,0), (-1,-1), HexColor('#777799')), ('FONTSIZE', (0,0), (-1,-1), 8), ('ALIGN', (0,0), (-1,-1), 'CENTER'), ('TOPPADDING', (0,0), (-1,-1), 8), ('BOTTOMPADDING', (0,0), (-1,-1), 8)]))
+    elements.append(ft)
+    doc.build(elements)
+    buffer.seek(0)
+    pdf_bytes = buffer.getvalue()
+    # Store record
+    report_id = str(uuid.uuid4())
+    report_filename = f"report_{report_id}.pdf"
+    (PDF_DIR / report_filename).write_bytes(pdf_bytes)
+    report_doc = {"id": report_id, "name": f"Analytics Report - {report_type.capitalize()}", "type": "report", "status": "ready", "pages": 1, "size_kb": round(len(pdf_bytes)/1024, 1), "filename": report_filename, "created_at": datetime.now(timezone.utc).isoformat(), "created_by": user["email"], "tags": ["analytics", "report", report_type], "lead_name": "", "company": "", "industry": ""}
+    await db.pdfs.insert_one(report_doc)
+    report_doc.pop("_id", None)
+    await log_activity(user["email"], "generated_report", "report", f"Analytics Report - {report_type}", f"PDF report with {total_leads} leads, {total_outreach} outreach")
+    return StreamingResponse(io.BytesIO(pdf_bytes), media_type="application/pdf", headers={"Content-Disposition": f"attachment; filename=nextcore_report_{report_type}.pdf"})
 
 # ═══════════════════════════════════════════
 # Workspace / Multi-Tenant Routes

@@ -426,6 +426,22 @@ class EmailSendInput(BaseModel):
     subject: str
     message: str
 
+class CampaignCreate(BaseModel):
+    name: str
+    steps: list  # [{day: 1, subject: "...", message: "...", channel: "email"}]
+    industry: Optional[str] = ""
+
+class CampaignAssign(BaseModel):
+    lead_ids: list
+
+class ABTestCreate(BaseModel):
+    name: str
+    lead_ids: list
+    variant_a: dict  # {subject: "...", message: "..."}
+    variant_b: dict  # {subject: "...", message: "..."}
+    channel: Optional[str] = "email"
+    winner_metric: Optional[str] = "open_rate"  # open_rate or click_rate
+
 # ═══════════════════════════════════════════
 # WebSocket Endpoint
 # ═══════════════════════════════════════════
@@ -1015,6 +1031,294 @@ async def get_email_config_status(request: Request):
     key = os.environ.get("SENDGRID_API_KEY", "")
     has_key = bool(key and key != "your_sendgrid_api_key_here")
     return {"sendgrid_configured": has_key, "mode": "live" if has_key else "simulation", "sender_email": os.environ.get("SENDER_EMAIL", "noreply@nextcore.agent")}
+
+# ═══════════════════════════════════════════
+# Drip Campaign Routes
+# ═══════════════════════════════════════════
+@api_router.get("/campaigns")
+async def list_campaigns(request: Request):
+    await get_current_user(request)
+    campaigns = await db.campaigns.find({}, {"_id": 0}).sort("created_at", -1).to_list(100)
+    return campaigns
+
+@api_router.post("/campaigns")
+async def create_campaign(input: CampaignCreate, request: Request):
+    user = await get_current_user(request)
+    require_role(user, "manager")
+    campaign_doc = {
+        "id": str(uuid.uuid4()),
+        "name": input.name,
+        "steps": input.steps,
+        "industry": input.industry,
+        "status": "active",
+        "assigned_leads": [],
+        "stats": {"total_sent": 0, "total_opened": 0, "total_replied": 0},
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_by": user["email"]
+    }
+    await db.campaigns.insert_one(campaign_doc)
+    campaign_doc.pop("_id", None)
+    return campaign_doc
+
+@api_router.get("/campaigns/{campaign_id}")
+async def get_campaign(campaign_id: str, request: Request):
+    await get_current_user(request)
+    campaign = await db.campaigns.find_one({"id": campaign_id}, {"_id": 0})
+    if not campaign:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    # Get execution log
+    executions = await db.campaign_executions.find({"campaign_id": campaign_id}, {"_id": 0}).sort("executed_at", -1).to_list(200)
+    campaign["executions"] = executions
+    return campaign
+
+@api_router.post("/campaigns/{campaign_id}/assign")
+async def assign_campaign(campaign_id: str, input: CampaignAssign, request: Request):
+    user = await get_current_user(request)
+    require_role(user, "manager")
+    campaign = await db.campaigns.find_one({"id": campaign_id})
+    if not campaign:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    for lead_id in input.lead_ids:
+        lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
+        if not lead:
+            continue
+        # Create enrollment
+        enrollment = {
+            "id": str(uuid.uuid4()),
+            "campaign_id": campaign_id,
+            "lead_id": lead_id,
+            "lead_name": lead["name"],
+            "lead_email": lead.get("email", ""),
+            "current_step": 0,
+            "status": "active",
+            "enrolled_at": datetime.now(timezone.utc).isoformat(),
+            "next_send_at": datetime.now(timezone.utc).isoformat(),
+            "enrolled_by": user["email"]
+        }
+        await db.campaign_enrollments.insert_one(enrollment)
+    await db.campaigns.update_one({"id": campaign_id}, {"$addToSet": {"assigned_leads": {"$each": input.lead_ids}}})
+    await notifier.broadcast({"type": "campaign_assigned", "message": f"{len(input.lead_ids)} leads assigned to campaign '{campaign['name']}'", "by": user["email"]})
+    return {"message": f"{len(input.lead_ids)} leads enrolled"}
+
+@api_router.post("/campaigns/{campaign_id}/execute")
+async def execute_campaign_step(campaign_id: str, request: Request):
+    """Execute the next pending step for all enrolled leads."""
+    user = await get_current_user(request)
+    require_role(user, "manager")
+    campaign = await db.campaigns.find_one({"id": campaign_id}, {"_id": 0})
+    if not campaign:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    enrollments = await db.campaign_enrollments.find({"campaign_id": campaign_id, "status": "active"}, {"_id": 0}).to_list(1000)
+    sent_count = 0
+    for enrollment in enrollments:
+        step_idx = enrollment.get("current_step", 0)
+        if step_idx >= len(campaign["steps"]):
+            await db.campaign_enrollments.update_one({"id": enrollment["id"]}, {"$set": {"status": "completed"}})
+            continue
+        step = campaign["steps"][step_idx]
+        lead = await db.leads.find_one({"id": enrollment["lead_id"]}, {"_id": 0})
+        if not lead:
+            continue
+        # Personalize message
+        message = step.get("message", "").replace("{{name}}", lead["name"].split()[0]).replace("{{company}}", lead.get("company", "")).replace("{{industry}}", lead.get("industry", ""))
+        subject = step.get("subject", "").replace("{{name}}", lead["name"].split()[0]).replace("{{company}}", lead.get("company", ""))
+        # Send email
+        result = await send_email_sendgrid(lead.get("email", ""), subject, f"<div style='font-family:sans-serif;'><p>{message}</p><p style='color:#888;font-size:11px;'>Sent via Nextcore Agent</p></div>")
+        # Track
+        outreach_doc = {
+            "id": str(uuid.uuid4()), "lead_id": enrollment["lead_id"], "channel": step.get("channel", "email"),
+            "message": message, "subject": subject, "status": "sent",
+            "sent_at": datetime.now(timezone.utc).isoformat(), "sent_by": user["email"],
+            "response": None, "response_at": None, "campaign_id": campaign_id, "step": step_idx
+        }
+        await db.outreach.insert_one(outreach_doc)
+        if step.get("channel", "email") == "email":
+            await db.emails.insert_one({
+                "id": str(uuid.uuid4()), "lead_id": enrollment["lead_id"],
+                "subject": subject, "body": f"<p>{message}</p>", "to_email": lead.get("email", ""),
+                "status": "delivered" if result["status"] == "sent" else "sent",
+                "opens": 0, "clicks": 0, "replies": 0, "score": 0,
+                "sent_at": datetime.now(timezone.utc).isoformat(), "sent_by": user["email"],
+                "campaign_id": campaign_id
+            })
+        # Log execution
+        await db.campaign_executions.insert_one({
+            "id": str(uuid.uuid4()), "campaign_id": campaign_id, "lead_id": enrollment["lead_id"],
+            "lead_name": lead["name"], "step": step_idx, "subject": subject,
+            "status": result["status"], "executed_at": datetime.now(timezone.utc).isoformat()
+        })
+        # Advance step
+        next_step = step_idx + 1
+        next_day = campaign["steps"][next_step]["day"] if next_step < len(campaign["steps"]) else None
+        next_send = (datetime.now(timezone.utc) + timedelta(days=next_day - step["day"])).isoformat() if next_day else None
+        await db.campaign_enrollments.update_one({"id": enrollment["id"]}, {"$set": {
+            "current_step": next_step,
+            "status": "completed" if next_step >= len(campaign["steps"]) else "active",
+            "next_send_at": next_send
+        }})
+        sent_count += 1
+    # Update campaign stats
+    await db.campaigns.update_one({"id": campaign_id}, {"$inc": {"stats.total_sent": sent_count}})
+    await notifier.broadcast({"type": "campaign_executed", "message": f"Campaign '{campaign['name']}' step executed: {sent_count} emails sent", "by": user["email"]})
+    return {"sent": sent_count, "campaign": campaign["name"]}
+
+@api_router.put("/campaigns/{campaign_id}/status")
+async def update_campaign_status(campaign_id: str, request: Request):
+    user = await get_current_user(request)
+    require_role(user, "manager")
+    body = await request.json()
+    new_status = body.get("status")
+    if new_status not in ["active", "paused", "completed"]:
+        raise HTTPException(status_code=400, detail="Invalid status")
+    await db.campaigns.update_one({"id": campaign_id}, {"$set": {"status": new_status}})
+    return {"message": f"Campaign status updated to {new_status}"}
+
+@api_router.delete("/campaigns/{campaign_id}")
+async def delete_campaign(campaign_id: str, request: Request):
+    user = await get_current_user(request)
+    require_role(user, "manager")
+    await db.campaigns.delete_one({"id": campaign_id})
+    await db.campaign_enrollments.delete_many({"campaign_id": campaign_id})
+    await db.campaign_executions.delete_many({"campaign_id": campaign_id})
+    return {"message": "Campaign deleted"}
+
+# ═══════════════════════════════════════════
+# A/B Testing Routes
+# ═══════════════════════════════════════════
+@api_router.get("/ab-tests")
+async def list_ab_tests(request: Request):
+    await get_current_user(request)
+    tests = await db.ab_tests.find({}, {"_id": 0}).sort("created_at", -1).to_list(100)
+    return tests
+
+@api_router.post("/ab-tests")
+async def create_ab_test(input: ABTestCreate, request: Request):
+    user = await get_current_user(request)
+    require_role(user, "manager")
+    # Split leads 50/50
+    lead_ids = input.lead_ids
+    random.shuffle(lead_ids)
+    mid = len(lead_ids) // 2
+    group_a = lead_ids[:mid] if mid > 0 else lead_ids[:1]
+    group_b = lead_ids[mid:] if mid > 0 else lead_ids[1:]
+    test_doc = {
+        "id": str(uuid.uuid4()),
+        "name": input.name,
+        "variant_a": {**input.variant_a, "lead_ids": group_a, "sent": 0, "opens": 0, "clicks": 0, "replies": 0},
+        "variant_b": {**input.variant_b, "lead_ids": group_b, "sent": 0, "opens": 0, "clicks": 0, "replies": 0},
+        "channel": input.channel,
+        "winner_metric": input.winner_metric,
+        "status": "draft",
+        "winner": None,
+        "total_leads": len(lead_ids),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_by": user["email"]
+    }
+    await db.ab_tests.insert_one(test_doc)
+    test_doc.pop("_id", None)
+    return test_doc
+
+@api_router.get("/ab-tests/{test_id}")
+async def get_ab_test(test_id: str, request: Request):
+    await get_current_user(request)
+    test = await db.ab_tests.find_one({"id": test_id}, {"_id": 0})
+    if not test:
+        raise HTTPException(status_code=404, detail="A/B test not found")
+    return test
+
+@api_router.post("/ab-tests/{test_id}/send")
+async def send_ab_test(test_id: str, request: Request):
+    """Send both variants to their respective lead groups."""
+    user = await get_current_user(request)
+    require_role(user, "manager")
+    test = await db.ab_tests.find_one({"id": test_id}, {"_id": 0})
+    if not test:
+        raise HTTPException(status_code=404, detail="A/B test not found")
+    sent_a, sent_b = 0, 0
+    for variant_key in ["variant_a", "variant_b"]:
+        variant = test[variant_key]
+        for lead_id in variant.get("lead_ids", []):
+            lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
+            if not lead:
+                continue
+            subject = variant.get("subject", "No Subject").replace("{{name}}", lead["name"].split()[0]).replace("{{company}}", lead.get("company", ""))
+            message = variant.get("message", "").replace("{{name}}", lead["name"].split()[0]).replace("{{company}}", lead.get("company", ""))
+            result = await send_email_sendgrid(lead.get("email", ""), subject, f"<div style='font-family:sans-serif;'><p>{message}</p></div>")
+            # Track outreach
+            await db.outreach.insert_one({
+                "id": str(uuid.uuid4()), "lead_id": lead_id, "channel": test.get("channel", "email"),
+                "message": message, "subject": subject, "status": "sent",
+                "sent_at": datetime.now(timezone.utc).isoformat(), "sent_by": user["email"],
+                "response": None, "response_at": None, "ab_test_id": test_id, "variant": variant_key
+            })
+            # Track email
+            email_id = str(uuid.uuid4())
+            await db.emails.insert_one({
+                "id": email_id, "lead_id": lead_id, "subject": subject,
+                "body": f"<p>{message}</p>", "to_email": lead.get("email", ""),
+                "status": "delivered" if result["status"] == "sent" else "sent",
+                "opens": 0, "clicks": 0, "replies": 0, "score": 0,
+                "sent_at": datetime.now(timezone.utc).isoformat(), "sent_by": user["email"],
+                "ab_test_id": test_id, "variant": variant_key
+            })
+            if variant_key == "variant_a":
+                sent_a += 1
+            else:
+                sent_b += 1
+    # Update stats
+    await db.ab_tests.update_one({"id": test_id}, {"$set": {
+        "status": "running",
+        "variant_a.sent": sent_a,
+        "variant_b.sent": sent_b,
+        "sent_at": datetime.now(timezone.utc).isoformat()
+    }})
+    await notifier.broadcast({"type": "ab_test_sent", "message": f"A/B test '{test['name']}' sent: {sent_a} variant A, {sent_b} variant B", "by": user["email"]})
+    return {"sent_a": sent_a, "sent_b": sent_b}
+
+@api_router.post("/ab-tests/{test_id}/refresh-stats")
+async def refresh_ab_stats(test_id: str, request: Request):
+    """Refresh A/B test stats from email tracking data and auto-select winner."""
+    await get_current_user(request)
+    test = await db.ab_tests.find_one({"id": test_id}, {"_id": 0})
+    if not test:
+        raise HTTPException(status_code=404, detail="A/B test not found")
+    for variant_key in ["variant_a", "variant_b"]:
+        emails = await db.emails.find({"ab_test_id": test_id, "variant": variant_key}, {"_id": 0}).to_list(1000)
+        opens = sum(e.get("opens", 0) for e in emails)
+        clicks = sum(e.get("clicks", 0) for e in emails)
+        replies = sum(e.get("replies", 0) for e in emails)
+        sent = len(emails)
+        await db.ab_tests.update_one({"id": test_id}, {"$set": {
+            f"{variant_key}.sent": sent, f"{variant_key}.opens": opens,
+            f"{variant_key}.clicks": clicks, f"{variant_key}.replies": replies
+        }})
+    # Re-fetch and determine winner
+    test = await db.ab_tests.find_one({"id": test_id}, {"_id": 0})
+    metric = test.get("winner_metric", "open_rate")
+    a_sent = max(test["variant_a"].get("sent", 0), 1)
+    b_sent = max(test["variant_b"].get("sent", 0), 1)
+    if metric == "open_rate":
+        a_score = test["variant_a"].get("opens", 0) / a_sent
+        b_score = test["variant_b"].get("opens", 0) / b_sent
+    else:
+        a_score = test["variant_a"].get("clicks", 0) / a_sent
+        b_score = test["variant_b"].get("clicks", 0) / b_sent
+    winner = None
+    if a_score > b_score:
+        winner = "variant_a"
+    elif b_score > a_score:
+        winner = "variant_b"
+    else:
+        winner = "tie"
+    await db.ab_tests.update_one({"id": test_id}, {"$set": {"winner": winner, "status": "completed" if winner != "tie" else "running"}})
+    return {"winner": winner, "variant_a_score": round(a_score * 100, 1), "variant_b_score": round(b_score * 100, 1)}
+
+@api_router.delete("/ab-tests/{test_id}")
+async def delete_ab_test(test_id: str, request: Request):
+    user = await get_current_user(request)
+    require_role(user, "manager")
+    await db.ab_tests.delete_one({"id": test_id})
+    return {"message": "A/B test deleted"}
 
 # ═══════════════════════════════════════════
 # Seed Data

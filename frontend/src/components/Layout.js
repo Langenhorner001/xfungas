@@ -1,6 +1,6 @@
 import { NavLink, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
-import { LayoutDashboard, Send, Mail, FileText, Users, GitBranch, BarChart3, Sparkles, FileDown, ChevronLeft, LogOut, Zap, Bell, X, UserPlus, MailOpen, MousePointerClick, MessageSquare, Settings } from 'lucide-react';
+import { LayoutDashboard, Send, Mail, FileText, Users, GitBranch, BarChart3, Sparkles, FileDown, ChevronLeft, LogOut, Zap, Bell, X, UserPlus, MailOpen, MousePointerClick, MessageSquare, Settings, Workflow, FlaskConical } from 'lucide-react';
 import { useState, useEffect, useRef, useCallback } from 'react';
 
 const navItems = [
@@ -11,6 +11,8 @@ const navItems = [
   { path: '/leads', label: 'Leads', icon: Users },
   { path: '/pipeline', label: 'Pipeline', icon: GitBranch },
   { path: '/analytics', label: 'Analytics', icon: BarChart3 },
+  { path: '/campaigns', label: 'Campaigns', icon: Workflow },
+  { path: '/ab-testing', label: 'A/B Testing', icon: FlaskConical },
   { path: '/content-studio', label: 'Content Studio', icon: Sparkles },
   { path: '/pdf-tools', label: 'PDF Tools', icon: FileDown },
   { path: '/settings', label: 'Settings', icon: Settings, adminOnly: true },

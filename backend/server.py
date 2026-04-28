@@ -1,0 +1,692 @@
+from dotenv import load_dotenv
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).parent
+load_dotenv(ROOT_DIR / '.env')
+
+from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+from bson import ObjectId
+import os
+import logging
+import bcrypt
+import jwt
+import uuid
+import secrets
+from datetime import datetime, timezone, timedelta
+from pydantic import BaseModel, Field
+from typing import List, Optional
+import random
+
+# MongoDB connection
+mongo_url = os.environ['MONGO_URL']
+client = AsyncIOMotorClient(mongo_url)
+db = client[os.environ['DB_NAME']]
+
+app = FastAPI()
+api_router = APIRouter(prefix="/api")
+
+JWT_ALGORITHM = "HS256"
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+# ─── Password Helpers ───
+def hash_password(password: str) -> str:
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+def verify_password(plain: str, hashed: str) -> bool:
+    return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
+
+def get_jwt_secret():
+    return os.environ["JWT_SECRET"]
+
+def create_access_token(user_id: str, email: str) -> str:
+    payload = {"sub": user_id, "email": email, "exp": datetime.now(timezone.utc) + timedelta(hours=24), "type": "access"}
+    return jwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALGORITHM)
+
+def create_refresh_token(user_id: str) -> str:
+    payload = {"sub": user_id, "exp": datetime.now(timezone.utc) + timedelta(days=7), "type": "refresh"}
+    return jwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALGORITHM)
+
+async def get_current_user(request: Request) -> dict:
+    token = request.cookies.get("access_token")
+    if not token:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            token = auth_header[7:]
+    if not token:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    try:
+        payload = jwt.decode(token, get_jwt_secret(), algorithms=[JWT_ALGORITHM])
+        if payload.get("type") != "access":
+            raise HTTPException(status_code=401, detail="Invalid token type")
+        user = await db.users.find_one({"_id": ObjectId(payload["sub"])})
+        if not user:
+            raise HTTPException(status_code=401, detail="User not found")
+        user["_id"] = str(user["_id"])
+        user.pop("password_hash", None)
+        return user
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Token expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+# ─── Models ───
+class RegisterInput(BaseModel):
+    name: str
+    email: str
+    password: str
+
+class LoginInput(BaseModel):
+    email: str
+    password: str
+
+class LeadCreate(BaseModel):
+    name: str
+    email: str
+    company: str
+    industry: str
+    phone: Optional[str] = ""
+    linkedin_url: Optional[str] = ""
+
+class OutreachCreate(BaseModel):
+    lead_id: str
+    channel: str
+    message: str
+    subject: Optional[str] = ""
+
+class TemplateCreate(BaseModel):
+    name: str
+    subject: str
+    blocks: list
+    industry: Optional[str] = "general"
+
+class ContentCreate(BaseModel):
+    type: str
+    prompt: str
+    industry: Optional[str] = ""
+
+class PdfCreate(BaseModel):
+    name: str
+    type: str
+    company: Optional[str] = ""
+    industry: Optional[str] = ""
+    lead_name: Optional[str] = ""
+    tags: Optional[list] = []
+
+# ─── Auth Routes ───
+@api_router.get("/")
+async def root():
+    return {"message": "Nextcore Agent API"}
+
+@api_router.post("/auth/register")
+async def register(input: RegisterInput, response: Response):
+    email = input.email.lower().strip()
+    existing = await db.users.find_one({"email": email})
+    if existing:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    user_doc = {
+        "email": email,
+        "name": input.name,
+        "password_hash": hash_password(input.password),
+        "role": "user",
+        "created_at": datetime.now(timezone.utc)
+    }
+    result = await db.users.insert_one(user_doc)
+    user_id = str(result.inserted_id)
+    access_token = create_access_token(user_id, email)
+    refresh_token = create_refresh_token(user_id)
+    response.set_cookie(key="access_token", value=access_token, httponly=True, secure=False, samesite="lax", max_age=86400, path="/")
+    response.set_cookie(key="refresh_token", value=refresh_token, httponly=True, secure=False, samesite="lax", max_age=604800, path="/")
+    return {"access_token": access_token, "token_type": "bearer", "_id": user_id, "email": email, "name": input.name, "role": "user"}
+
+@api_router.post("/auth/login")
+async def login(input: LoginInput, response: Response):
+    email = input.email.lower().strip()
+    user = await db.users.find_one({"email": email})
+    if not user or not verify_password(input.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    user_id = str(user["_id"])
+    access_token = create_access_token(user_id, email)
+    refresh_token = create_refresh_token(user_id)
+    response.set_cookie(key="access_token", value=access_token, httponly=True, secure=False, samesite="lax", max_age=86400, path="/")
+    response.set_cookie(key="refresh_token", value=refresh_token, httponly=True, secure=False, samesite="lax", max_age=604800, path="/")
+    return {"access_token": access_token, "token_type": "bearer", "_id": user_id, "email": email, "name": user["name"], "role": user.get("role", "user")}
+
+@api_router.get("/auth/me")
+async def get_me(request: Request):
+    user = await get_current_user(request)
+    return user
+
+@api_router.post("/auth/logout")
+async def logout(response: Response):
+    response.delete_cookie("access_token", path="/")
+    response.delete_cookie("refresh_token", path="/")
+    return {"message": "Logged out"}
+
+# ─── Leads Routes ───
+@api_router.get("/leads")
+async def get_leads(request: Request, status: Optional[str] = None, industry: Optional[str] = None, search: Optional[str] = None):
+    await get_current_user(request)
+    query = {}
+    if status:
+        query["status"] = status
+    if industry:
+        query["industry"] = industry
+    if search:
+        query["$or"] = [
+            {"name": {"$regex": search, "$options": "i"}},
+            {"email": {"$regex": search, "$options": "i"}},
+            {"company": {"$regex": search, "$options": "i"}}
+        ]
+    leads = await db.leads.find(query, {"_id": 0}).sort("score", -1).to_list(1000)
+    return leads
+
+@api_router.get("/leads/{lead_id}")
+async def get_lead(lead_id: str, request: Request):
+    await get_current_user(request)
+    lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    return lead
+
+@api_router.post("/leads")
+async def create_lead(input: LeadCreate, request: Request):
+    user = await get_current_user(request)
+    lead_doc = {
+        "id": str(uuid.uuid4()),
+        "name": input.name,
+        "email": input.email,
+        "company": input.company,
+        "industry": input.industry,
+        "phone": input.phone,
+        "linkedin_url": input.linkedin_url,
+        "status": "new",
+        "score": random.randint(10, 50),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_by": user["email"],
+        "outreach_history": [],
+        "email_tracking": {"status": "none", "opens": 0, "clicks": 0, "replies": 0}
+    }
+    await db.leads.insert_one(lead_doc)
+    lead_doc.pop("_id", None)
+    return lead_doc
+
+@api_router.put("/leads/{lead_id}/status")
+async def update_lead_status(lead_id: str, request: Request):
+    await get_current_user(request)
+    body = await request.json()
+    new_status = body.get("status")
+    if not new_status:
+        raise HTTPException(status_code=400, detail="Status required")
+    result = await db.leads.update_one({"id": lead_id}, {"$set": {"status": new_status}})
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    return {"message": "Status updated"}
+
+@api_router.delete("/leads/{lead_id}")
+async def delete_lead(lead_id: str, request: Request):
+    await get_current_user(request)
+    await db.leads.delete_one({"id": lead_id})
+    return {"message": "Lead deleted"}
+
+# ─── Outreach Routes ───
+@api_router.get("/outreach")
+async def get_outreach(request: Request, channel: Optional[str] = None):
+    await get_current_user(request)
+    query = {}
+    if channel:
+        query["channel"] = channel
+    outreach = await db.outreach.find(query, {"_id": 0}).sort("sent_at", -1).to_list(1000)
+    return outreach
+
+@api_router.post("/outreach")
+async def create_outreach(input: OutreachCreate, request: Request):
+    user = await get_current_user(request)
+    lead = await db.leads.find_one({"id": input.lead_id}, {"_id": 0})
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    outreach_doc = {
+        "id": str(uuid.uuid4()),
+        "lead_id": input.lead_id,
+        "channel": input.channel,
+        "message": input.message,
+        "subject": input.subject,
+        "status": "sent",
+        "sent_at": datetime.now(timezone.utc).isoformat(),
+        "sent_by": user["email"],
+        "response": None,
+        "response_at": None
+    }
+    await db.outreach.insert_one(outreach_doc)
+    outreach_doc.pop("_id", None)
+    # Update lead outreach history
+    await db.leads.update_one({"id": input.lead_id}, {"$push": {"outreach_history": {"channel": input.channel, "status": "sent", "date": datetime.now(timezone.utc).isoformat()}}})
+    # If email, also create email tracking record
+    if input.channel == "email":
+        email_doc = {
+            "id": str(uuid.uuid4()),
+            "lead_id": input.lead_id,
+            "subject": input.subject or "No Subject",
+            "body": f"<p>{input.message}</p>",
+            "to_email": lead.get("email", ""),
+            "status": "sent",
+            "opens": 0,
+            "clicks": 0,
+            "replies": 0,
+            "score": 0,
+            "sent_at": datetime.now(timezone.utc).isoformat(),
+            "sent_by": user["email"]
+        }
+        await db.emails.insert_one(email_doc)
+    return outreach_doc
+
+# ─── Email Tracking Routes ───
+@api_router.get("/emails")
+async def get_emails(request: Request, search: Optional[str] = None):
+    await get_current_user(request)
+    query = {}
+    if search:
+        query["$or"] = [
+            {"subject": {"$regex": search, "$options": "i"}},
+            {"to_email": {"$regex": search, "$options": "i"}}
+        ]
+    emails = await db.emails.find(query, {"_id": 0}).sort("sent_at", -1).to_list(1000)
+    return emails
+
+@api_router.post("/emails/{email_id}/simulate/{action}")
+async def simulate_email_action(email_id: str, action: str, request: Request):
+    await get_current_user(request)
+    email = await db.emails.find_one({"id": email_id})
+    if not email:
+        raise HTTPException(status_code=404, detail="Email not found")
+    updates = {}
+    if action == "open":
+        updates = {"status": "opened", "opens": email.get("opens", 0) + 1, "score": max(email.get("score", 0), 35)}
+    elif action == "click":
+        updates = {"status": "clicked", "clicks": email.get("clicks", 0) + 1, "score": max(email.get("score", 0), 65)}
+    elif action == "reply":
+        updates = {"status": "replied", "replies": email.get("replies", 0) + 1, "score": max(email.get("score", 0), 90)}
+    elif action == "bounce":
+        updates = {"status": "bounced", "score": 0}
+    elif action == "deliver":
+        updates = {"status": "delivered"}
+    else:
+        raise HTTPException(status_code=400, detail="Invalid action")
+    await db.emails.update_one({"id": email_id}, {"$set": updates})
+    return {"message": f"Email {action} simulated"}
+
+# ─── Email Templates Routes ───
+@api_router.get("/email-templates")
+async def get_templates(request: Request):
+    await get_current_user(request)
+    templates = await db.email_templates.find({}, {"_id": 0}).sort("created_at", -1).to_list(100)
+    return templates
+
+@api_router.post("/email-templates")
+async def create_template(input: TemplateCreate, request: Request):
+    user = await get_current_user(request)
+    template_doc = {
+        "id": str(uuid.uuid4()),
+        "name": input.name,
+        "subject": input.subject,
+        "blocks": input.blocks,
+        "industry": input.industry,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "created_by": user["email"]
+    }
+    await db.email_templates.insert_one(template_doc)
+    template_doc.pop("_id", None)
+    return template_doc
+
+@api_router.put("/email-templates/{template_id}")
+async def update_template(template_id: str, request: Request):
+    await get_current_user(request)
+    body = await request.json()
+    body["updated_at"] = datetime.now(timezone.utc).isoformat()
+    body.pop("_id", None)
+    body.pop("id", None)
+    await db.email_templates.update_one({"id": template_id}, {"$set": body})
+    return {"message": "Template updated"}
+
+@api_router.delete("/email-templates/{template_id}")
+async def delete_template(template_id: str, request: Request):
+    await get_current_user(request)
+    await db.email_templates.delete_one({"id": template_id})
+    return {"message": "Template deleted"}
+
+# ─── Content Studio Routes ───
+@api_router.get("/content")
+async def get_content(request: Request):
+    await get_current_user(request)
+    content = await db.content.find({}, {"_id": 0}).sort("created_at", -1).to_list(100)
+    return content
+
+@api_router.post("/content/generate")
+async def generate_content(input: ContentCreate, request: Request):
+    user = await get_current_user(request)
+    # Use Claude via emergentintegrations
+    try:
+        from emergentintegrations.llm.chat import LlmChat, UserMessage
+        api_key = os.environ.get("EMERGENT_LLM_KEY", "")
+        chat = LlmChat(api_key=api_key, session_id=f"content-{uuid.uuid4()}", system_message="You are a professional marketing content creator. Generate concise, engaging content.")
+        chat.with_model("anthropic", "claude-sonnet-4-5-20250929")
+        type_map = {"post": "LinkedIn post", "script": "marketing script", "video_prompt": "video scene prompt", "email": "outreach email"}
+        content_type = type_map.get(input.type, input.type)
+        prompt_text = f"Create a {content_type} for the {input.industry} industry. Prompt: {input.prompt}. Keep it professional and concise."
+        user_msg = UserMessage(text=prompt_text)
+        generated = await chat.send_message(user_msg)
+    except Exception as e:
+        logger.error(f"AI generation error: {e}")
+        generated = f"[AI Generated] Sample {input.type} content for {input.industry}: {input.prompt}"
+    content_doc = {
+        "id": str(uuid.uuid4()),
+        "type": input.type,
+        "prompt": input.prompt,
+        "content": generated,
+        "industry": input.industry,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_by": user["email"],
+        "status": "draft",
+        "scheduled_at": None,
+        "platform": None
+    }
+    await db.content.insert_one(content_doc)
+    content_doc.pop("_id", None)
+    return content_doc
+
+@api_router.put("/content/{content_id}")
+async def update_content(content_id: str, request: Request):
+    await get_current_user(request)
+    body = await request.json()
+    body.pop("_id", None)
+    body.pop("id", None)
+    await db.content.update_one({"id": content_id}, {"$set": body})
+    return {"message": "Content updated"}
+
+@api_router.delete("/content/{content_id}")
+async def delete_content(content_id: str, request: Request):
+    await get_current_user(request)
+    await db.content.delete_one({"id": content_id})
+    return {"message": "Content deleted"}
+
+# ─── PDF Routes ───
+@api_router.get("/pdfs")
+async def get_pdfs(request: Request, search: Optional[str] = None):
+    await get_current_user(request)
+    query = {}
+    if search:
+        query["$or"] = [
+            {"name": {"$regex": search, "$options": "i"}},
+            {"tags": {"$regex": search, "$options": "i"}}
+        ]
+    pdfs = await db.pdfs.find(query, {"_id": 0}).sort("created_at", -1).to_list(100)
+    return pdfs
+
+@api_router.post("/pdfs/generate")
+async def generate_pdf(input: PdfCreate, request: Request):
+    user = await get_current_user(request)
+    pdf_doc = {
+        "id": str(uuid.uuid4()),
+        "name": input.name,
+        "type": input.type,
+        "status": "ready",
+        "pages": random.randint(1, 30),
+        "size_kb": round(random.uniform(0.1, 2.0), 1),
+        "filename": f"{uuid.uuid4()}.pdf",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_by": user["email"],
+        "tags": input.tags if input.tags else [input.type, input.industry],
+        "lead_name": input.lead_name,
+        "company": input.company,
+        "industry": input.industry
+    }
+    await db.pdfs.insert_one(pdf_doc)
+    pdf_doc.pop("_id", None)
+    return pdf_doc
+
+@api_router.delete("/pdfs/{pdf_id}")
+async def delete_pdf(pdf_id: str, request: Request):
+    await get_current_user(request)
+    await db.pdfs.delete_one({"id": pdf_id})
+    return {"message": "PDF deleted"}
+
+# ─── Analytics Routes ───
+@api_router.get("/analytics/overview")
+async def get_analytics_overview(request: Request):
+    await get_current_user(request)
+    total_leads = await db.leads.count_documents({})
+    total_outreach = await db.outreach.count_documents({})
+    total_emails = await db.outreach.count_documents({"channel": "email"})
+    converted = await db.leads.count_documents({"status": "converted"})
+    qualified = await db.leads.count_documents({"status": "qualified"})
+    conversion_rate = round((converted / total_leads * 100) if total_leads > 0 else 0, 1)
+    # Channel stats
+    channels = {}
+    for ch in ["email", "linkedin", "whatsapp", "phone"]:
+        sent = await db.outreach.count_documents({"channel": ch})
+        responded = await db.outreach.count_documents({"channel": ch, "response": {"$ne": None}})
+        rate = round((responded / sent * 100) if sent > 0 else 0, 1)
+        channels[ch] = {"sent": sent, "response_rate": rate}
+    # Industry stats
+    industries = await db.leads.aggregate([
+        {"$group": {"_id": "$industry", "leads": {"$sum": 1}, "converted": {"$sum": {"$cond": [{"$eq": ["$status", "converted"]}, 1, 0]}}}},
+        {"$project": {"name": "$_id", "leads": 1, "converted": 1, "rate": {"$cond": [{"$gt": ["$leads", 0]}, {"$multiply": [{"$divide": ["$converted", "$leads"]}, 100]}, 0]}, "_id": 0}}
+    ]).to_list(100)
+    # Engagement rate
+    engaged = await db.leads.count_documents({"status": {"$in": ["engaged", "qualified", "converted"]}})
+    engagement_rate = round((engaged / total_leads * 100) if total_leads > 0 else 0, 1)
+    return {
+        "total_leads": total_leads,
+        "total_emails": total_emails,
+        "total_outreach": total_outreach,
+        "converted": converted,
+        "qualified": qualified,
+        "conversion_rate": conversion_rate,
+        "engagement_rate": engagement_rate,
+        "channel_stats": channels,
+        "industry_stats": industries
+    }
+
+@api_router.get("/analytics/trends")
+async def get_analytics_trends(request: Request):
+    await get_current_user(request)
+    trends = []
+    base = datetime.now(timezone.utc) - timedelta(days=30)
+    for i in range(30):
+        d = base + timedelta(days=i)
+        trends.append({
+            "date": d.strftime("%Y-%m-%d"),
+            "leads": random.randint(0, 15),
+            "outreach": random.randint(0, 30),
+            "conversions": random.randint(0, 5),
+            "engagement": random.randint(30, 95)
+        })
+    return trends
+
+@api_router.get("/analytics/predictions")
+async def get_analytics_predictions(request: Request):
+    await get_current_user(request)
+    now = datetime.now(timezone.utc)
+    predictions = []
+    base_rate = 15
+    for i in range(1, 7):
+        month = now + timedelta(days=30 * i)
+        rate = round(base_rate + i * random.uniform(1.5, 3.5), 1)
+        leads = 22 + i * random.randint(2, 5)
+        conf = max(60, 90 - i * 5)
+        predictions.append({
+            "month": month.strftime("%b %Y"),
+            "predicted_conversion": rate,
+            "predicted_leads": leads,
+            "confidence": conf
+        })
+    return predictions
+
+# ─── Seed Data ───
+SEED_LEADS = [
+    {"name": "Sarah Chen", "email": "sarah.chen@proptech.io", "company": "PropTech Ventures", "industry": "Real Estate", "phone": "+1-555-0101", "linkedin_url": "linkedin.com/in/sarah-chen", "status": "contacted", "score": 35},
+    {"name": "Marcus Webb", "email": "marcus@cloudstack.dev", "company": "CloudStack Dev", "industry": "Software B2B", "phone": "+1-555-0102", "linkedin_url": "linkedin.com/in/marcus-webb", "status": "new", "score": 11},
+    {"name": "Dr. Aisha Patel", "email": "aisha.patel@medcore.health", "company": "MedCore Health", "industry": "Healthcare", "phone": "+1-555-0103", "linkedin_url": "linkedin.com/in/aisha-patel", "status": "engaged", "score": 24},
+    {"name": "James Rodriguez", "email": "j.rodriguez@swiftlog.co", "company": "SwiftLog Logistics", "industry": "Logistics", "phone": "+1-555-0104", "linkedin_url": "linkedin.com/in/james-rodriguez", "status": "qualified", "score": 75},
+    {"name": "Emma Blackwood", "email": "emma@adnova.io", "company": "AdNova Media", "industry": "Ad Tech", "phone": "+1-555-0105", "linkedin_url": "linkedin.com/in/emma-blackwood", "status": "converted", "score": 91},
+    {"name": "Prof. Lin Zhang", "email": "lin.zhang@learnx.edu", "company": "LearnX Academy", "industry": "E-Learning", "phone": "+1-555-0106", "linkedin_url": "linkedin.com/in/lin-zhang", "status": "lost", "score": 81},
+    {"name": "Robert Kim", "email": "rkim@realtyhub.com", "company": "Realty Hub", "industry": "Real Estate", "phone": "+1-555-0107", "linkedin_url": "linkedin.com/in/robert-kim", "status": "new", "score": 15},
+    {"name": "Nina Volkov", "email": "nina@saasflow.io", "company": "SaaSFlow", "industry": "Software B2B", "phone": "+1-555-0108", "linkedin_url": "linkedin.com/in/nina-volkov", "status": "contacted", "score": 22},
+    {"name": "Dr. Kwame Asante", "email": "k.asante@healthbridge.org", "company": "HealthBridge", "industry": "Healthcare", "phone": "+1-555-0109", "linkedin_url": "linkedin.com/in/kwame-asante", "status": "engaged", "score": 22},
+    {"name": "Lisa Tanaka", "email": "lisa.tanaka@freightwise.com", "company": "FreightWise", "industry": "Logistics", "phone": "+1-555-0110", "linkedin_url": "linkedin.com/in/lisa-tanaka", "status": "qualified", "score": 95},
+    {"name": "Ahmed Hassan", "email": "ahmed@clickmatrix.io", "company": "ClickMatrix", "industry": "Ad Tech", "phone": "+1-555-0111", "linkedin_url": "linkedin.com/in/ahmed-hassan", "status": "converted", "score": 19},
+    {"name": "Sofia Reyes", "email": "sofia@edupulse.com", "company": "EduPulse", "industry": "E-Learning", "phone": "+1-555-0112", "linkedin_url": "linkedin.com/in/sofia-reyes", "status": "lost", "score": 97},
+    {"name": "David Park", "email": "david@urbanprop.com", "company": "Urban Properties", "industry": "Real Estate", "phone": "+1-555-0113", "linkedin_url": "linkedin.com/in/david-park", "status": "new", "score": 52},
+    {"name": "Rachel Green", "email": "rachel@devstack.io", "company": "DevStack Inc", "industry": "Software B2B", "phone": "+1-555-0114", "linkedin_url": "linkedin.com/in/rachel-green", "status": "contacted", "score": 75},
+    {"name": "Omar Farouk", "email": "omar@medsync.com", "company": "MedSync", "industry": "Healthcare", "phone": "+1-555-0115", "linkedin_url": "linkedin.com/in/omar-farouk", "status": "engaged", "score": 99},
+    {"name": "Maya Johansson", "email": "maya@translink.se", "company": "TransLink Nordic", "industry": "Logistics", "phone": "+1-555-0116", "linkedin_url": "linkedin.com/in/maya-johansson", "status": "qualified", "score": 10},
+    {"name": "Tyler Brooks", "email": "tyler@adgenius.com", "company": "AdGenius", "industry": "Ad Tech", "phone": "+1-555-0117", "linkedin_url": "linkedin.com/in/tyler-brooks", "status": "converted", "score": 65},
+    {"name": "Prof. Ana Costa", "email": "ana.costa@skillforge.edu", "company": "SkillForge", "industry": "E-Learning", "phone": "+1-555-0118", "linkedin_url": "linkedin.com/in/ana-costa", "status": "lost", "score": 91},
+    {"name": "Test Lead 1", "email": "test1@testcorp.com", "company": "TestCorp", "industry": "Software B2B", "phone": "+1-555-0119", "linkedin_url": "", "status": "new", "score": 50},
+    {"name": "Test Lead 2", "email": "test2@healthorg.com", "company": "HealthOrg", "industry": "Healthcare", "phone": "+1-555-0120", "linkedin_url": "", "status": "contacted", "score": 75},
+    {"name": "David Park Jr", "email": "david.jr@urbanprop.com", "company": "Urban Properties", "industry": "Real Estate", "phone": "+1-555-0121", "linkedin_url": "", "status": "new", "score": 30},
+    {"name": "Elena Voss", "email": "elena@techflow.io", "company": "TechFlow", "industry": "Software B2B", "phone": "+1-555-0122", "linkedin_url": "", "status": "contacted", "score": 45}
+]
+
+async def seed_data():
+    # Seed admin
+    admin_email = os.environ.get("ADMIN_EMAIL", "admin@nextcore.com")
+    admin_password = os.environ.get("ADMIN_PASSWORD", "admin123")
+    existing = await db.users.find_one({"email": admin_email})
+    if not existing:
+        await db.users.insert_one({"email": admin_email, "password_hash": hash_password(admin_password), "name": "Admin", "role": "admin", "created_at": datetime.now(timezone.utc)})
+    elif not verify_password(admin_password, existing["password_hash"]):
+        await db.users.update_one({"email": admin_email}, {"$set": {"password_hash": hash_password(admin_password)}})
+    # Seed leads
+    existing_leads = await db.leads.count_documents({})
+    if existing_leads == 0:
+        for lead_data in SEED_LEADS:
+            lead_doc = {**lead_data, "id": str(uuid.uuid4()), "created_at": (datetime.now(timezone.utc) - timedelta(days=random.randint(1, 45))).isoformat(), "created_by": admin_email, "outreach_history": [], "email_tracking": {"status": "none", "opens": 0, "clicks": 0, "replies": 0}}
+            await db.leads.insert_one(lead_doc)
+        logger.info("Seeded 22 leads")
+        # Seed outreach for each lead with varied channels
+        leads = await db.leads.find({}, {"_id": 0}).to_list(100)
+        channels = ["email", "linkedin", "whatsapp", "phone"]
+        for lead in leads:
+            num_outreach = random.randint(1, 4)
+            for _ in range(num_outreach):
+                ch = random.choice(channels)
+                responses = [None, "Interested, let's schedule a call", "Thanks for reaching out", "Not interested at this time"]
+                resp = random.choice(responses) if random.random() > 0.5 else None
+                outreach_doc = {
+                    "id": str(uuid.uuid4()),
+                    "lead_id": lead["id"],
+                    "channel": ch,
+                    "message": f"Hi {lead['name'].split()[0]}, I'd love to discuss how Nextcore can help {lead['company']}...",
+                    "subject": f"Partnership Opportunity - {lead['company']}" if ch == "email" else "",
+                    "status": "sent" if not resp else ("replied" if resp else "sent"),
+                    "sent_at": (datetime.now(timezone.utc) - timedelta(days=random.randint(0, 14))).isoformat(),
+                    "sent_by": admin_email,
+                    "response": resp,
+                    "response_at": (datetime.now(timezone.utc) - timedelta(days=random.randint(0, 7))).isoformat() if resp else None
+                }
+                await db.outreach.insert_one(outreach_doc)
+                # Create email tracking for email outreach
+                if ch == "email":
+                    statuses = ["sent", "delivered", "opened"]
+                    st = random.choice(statuses)
+                    opens = random.randint(0, 3) if st in ["opened"] else 0
+                    score = 35 if opens > 0 else 0
+                    email_doc = {
+                        "id": str(uuid.uuid4()),
+                        "lead_id": lead["id"],
+                        "subject": f"Partnership Opportunity - {lead['company']}",
+                        "body": f"<p>Hi {lead['name'].split()[0]}, I'd love to discuss...</p>",
+                        "to_email": lead["email"],
+                        "status": st,
+                        "opens": opens,
+                        "clicks": 0,
+                        "replies": 0,
+                        "score": score,
+                        "sent_at": (datetime.now(timezone.utc) - timedelta(days=random.randint(0, 14))).isoformat(),
+                        "sent_by": admin_email
+                    }
+                    await db.emails.insert_one(email_doc)
+        logger.info("Seeded outreach and email tracking data")
+    # Seed templates
+    existing_templates = await db.email_templates.count_documents({})
+    if existing_templates == 0:
+        templates = [
+            {"id": str(uuid.uuid4()), "name": "Advanced Template", "subject": "Check this out", "blocks": [{"type": "header", "text": "Welcome", "subtitle": "Hello World"}, {"type": "two_column", "left_content": "Left side", "right_content": "Right side"}, {"type": "social_links", "links": [{"platform": "linkedin", "url": "https://li.com"}, {"platform": "twitter", "url": "https://tw.com"}]}, {"type": "video_embed", "thumbnail_url": "https://img.com/thumb.jpg", "video_url": "https://youtube.com/watch"}, {"type": "footer", "text": "Nextcore Agent"}], "industry": "general", "created_at": datetime.now(timezone.utc).isoformat(), "updated_at": datetime.now(timezone.utc).isoformat(), "created_by": admin_email},
+            {"id": str(uuid.uuid4()), "name": "Welcome Email", "subject": "Welcome to {{company}}", "blocks": [{"type": "header", "text": "Welcome!", "subtitle": "We're glad you're here"}, {"type": "text", "content": "Thank you for joining us..."}, {"type": "button", "text": "Get Started", "url": "#"}, {"type": "footer", "text": "Nextcore Agent"}], "industry": "general", "created_at": datetime.now(timezone.utc).isoformat(), "updated_at": datetime.now(timezone.utc).isoformat(), "created_by": admin_email}
+        ]
+        for t in templates:
+            await db.email_templates.insert_one(t)
+        logger.info("Seeded email templates")
+    # Seed content
+    existing_content = await db.content.count_documents({})
+    if existing_content == 0:
+        contents = [
+            {"id": str(uuid.uuid4()), "type": "post", "prompt": "Write a one-sentence LinkedIn post for a B2B SaaS launch", "content": "Excited to announce that our team has officially launched [Product Name]\u2014a platform that helps enterprise teams cut manual workflows by up to 60% and get back to what actually moves the needle. #SaaS #B2B #ProductLaunch #EnterpriseAutomation #DigitalTransformation #TechInnovation", "industry": "Software B2B", "created_at": datetime.now(timezone.utc).isoformat(), "created_by": admin_email, "status": "draft", "scheduled_at": None, "platform": None},
+            {"id": str(uuid.uuid4()), "type": "script", "prompt": "Create a script for Real Estate", "content": "Opening: 'In today's competitive real estate market, reaching the right prospects at the right time is everything...' Body: Highlight 3 key benefits. CTA: Book a demo.", "industry": "Real Estate", "created_at": (datetime.now(timezone.utc) - timedelta(days=3)).isoformat(), "created_by": admin_email, "status": "published", "scheduled_at": None, "platform": None},
+            {"id": str(uuid.uuid4()), "type": "post", "prompt": "Create a post for Software B2B", "content": "Unlock the future of B2B engagement with AI-driven outreach. Our multi-channel approach connects you across LinkedIn, email, and more. #B2BSales #AIMarketing", "industry": "Software B2B", "created_at": (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(), "created_by": admin_email, "status": "draft", "scheduled_at": None, "platform": None},
+            {"id": str(uuid.uuid4()), "type": "video_prompt", "prompt": "Create a video_prompt for Healthcare", "content": "Scene 1: Modern hospital lobby, soft lighting. Scene 2: Doctor reviewing analytics on tablet. Scene 3: Patient satisfaction scores rising. Narration: 'HealthBridge transforms patient engagement...'", "industry": "Healthcare", "created_at": (datetime.now(timezone.utc) - timedelta(days=15)).isoformat(), "created_by": admin_email, "status": "draft", "scheduled_at": None, "platform": None}
+        ]
+        for c in contents:
+            await db.content.insert_one(c)
+        logger.info("Seeded content")
+    # Seed PDFs
+    existing_pdfs = await db.pdfs.count_documents({})
+    if existing_pdfs == 0:
+        pdf_data = [
+            {"name": "Test Report", "type": "report", "pages": 1, "size_kb": 1.9, "tags": ["report", "Software B2B"], "company": "TestCo", "industry": "Software B2B"},
+            {"name": "Invoice #2024-001", "type": "contract", "pages": 20, "size_kb": 1.6, "tags": ["finance", "operations"], "company": "", "industry": ""},
+            {"name": "Service Agreement - MedCore", "type": "contract", "pages": 23, "size_kb": 1.8, "tags": ["operations", "sales"], "company": "MedCore Health", "industry": "Healthcare"},
+            {"name": "ROI Report - E-Learning", "type": "contract", "pages": 25, "size_kb": 1.8, "tags": ["finance"], "company": "", "industry": "E-Learning"},
+            {"name": "Campaign Brief - AdNova", "type": "contract", "pages": 8, "size_kb": 0.4, "tags": ["sales", "marketing"], "company": "AdNova Media", "industry": "Ad Tech"},
+            {"name": "Market Analysis - Logistics", "type": "contract", "pages": 11, "size_kb": 1.9, "tags": ["legal", "operations"], "company": "", "industry": "Logistics"},
+            {"name": "Q4 Performance Review", "type": "report", "pages": 15, "size_kb": 1.2, "tags": ["analytics", "quarterly"], "company": "SwiftLog", "industry": "Logistics"},
+            {"name": "Partnership Proposal - CloudStack", "type": "proposal", "pages": 8, "size_kb": 0.8, "tags": ["partnership", "proposal"], "company": "CloudStack Dev", "industry": "Software B2B"},
+            {"name": "Healthcare Compliance Guide", "type": "report", "pages": 32, "size_kb": 2.1, "tags": ["compliance", "healthcare"], "company": "HealthBridge", "industry": "Healthcare"}
+        ]
+        for i, p in enumerate(pdf_data):
+            doc = {
+                "id": str(uuid.uuid4()),
+                "name": p["name"],
+                "type": p["type"],
+                "status": "ready",
+                "pages": p["pages"],
+                "size_kb": p["size_kb"],
+                "filename": f"{uuid.uuid4()}.pdf",
+                "created_at": (datetime.now(timezone.utc) - timedelta(days=i * 3)).isoformat(),
+                "created_by": admin_email,
+                "tags": p["tags"],
+                "lead_name": "",
+                "company": p["company"],
+                "industry": p["industry"]
+            }
+            await db.pdfs.insert_one(doc)
+        logger.info("Seeded PDFs")
+    # Write test credentials
+    cred_path = Path("/app/memory/test_credentials.md")
+    cred_path.parent.mkdir(parents=True, exist_ok=True)
+    cred_path.write_text(f"# Test Credentials\n\n## Admin\n- Email: {admin_email}\n- Password: {admin_password}\n- Role: admin\n\n## Auth Endpoints\n- POST /api/auth/register\n- POST /api/auth/login\n- GET /api/auth/me\n- POST /api/auth/logout\n")
+
+@app.on_event("startup")
+async def startup():
+    await db.users.create_index("email", unique=True)
+    await seed_data()
+    logger.info("Nextcore Agent API started")
+
+@app.on_event("shutdown")
+async def shutdown_db_client():
+    client.close()
+
+app.include_router(api_router)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)

@@ -120,6 +120,28 @@ async def get_current_user(request: Request) -> dict:
         raise HTTPException(status_code=401, detail="Invalid token")
 
 # ═══════════════════════════════════════════
+# Role-Based Permission Helpers
+# ═══════════════════════════════════════════
+# Roles: admin (full access), manager (manage content, no user mgmt), user (view + limited create)
+ROLE_HIERARCHY = {"admin": 3, "manager": 2, "user": 1}
+
+def require_role(user: dict, min_role: str):
+    user_level = ROLE_HIERARCHY.get(user.get("role", "user"), 1)
+    required_level = ROLE_HIERARCHY.get(min_role, 1)
+    if user_level < required_level:
+        raise HTTPException(status_code=403, detail=f"Requires {min_role} role or higher")
+
+async def get_admin_user(request: Request) -> dict:
+    user = await get_current_user(request)
+    require_role(user, "admin")
+    return user
+
+async def get_manager_user(request: Request) -> dict:
+    user = await get_current_user(request)
+    require_role(user, "manager")
+    return user
+
+# ═══════════════════════════════════════════
 # SendGrid Email Service
 # ═══════════════════════════════════════════
 async def send_email_sendgrid(to_email: str, subject: str, html_content: str) -> dict:
@@ -491,6 +513,52 @@ async def logout(response: Response):
     return {"message": "Logged out"}
 
 # ═══════════════════════════════════════════
+# User Management Routes (Admin Only)
+# ═══════════════════════════════════════════
+@api_router.get("/users")
+async def list_users(request: Request):
+    user = await get_admin_user(request)
+    users = await db.users.find({}, {"password_hash": 0}).to_list(1000)
+    for u in users:
+        u["_id"] = str(u["_id"])
+    return users
+
+@api_router.put("/users/{user_id}/role")
+async def update_user_role(user_id: str, request: Request):
+    admin = await get_admin_user(request)
+    body = await request.json()
+    new_role = body.get("role")
+    if new_role not in ["admin", "manager", "user"]:
+        raise HTTPException(status_code=400, detail="Invalid role. Must be admin, manager, or user")
+    if user_id == admin["_id"]:
+        raise HTTPException(status_code=400, detail="Cannot change your own role")
+    result = await db.users.update_one({"_id": ObjectId(user_id)}, {"$set": {"role": new_role}})
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="User not found")
+    return {"message": f"Role updated to {new_role}"}
+
+@api_router.delete("/users/{user_id}")
+async def delete_user(user_id: str, request: Request):
+    admin = await get_admin_user(request)
+    if user_id == admin["_id"]:
+        raise HTTPException(status_code=400, detail="Cannot delete yourself")
+    result = await db.users.delete_one({"_id": ObjectId(user_id)})
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="User not found")
+    return {"message": "User deleted"}
+
+# ═══════════════════════════════════════════
+# Email Settings (Admin)
+# ═══════════════════════════════════════════
+@api_router.post("/email-config/test")
+async def test_email_config(request: Request):
+    user = await get_admin_user(request)
+    body = await request.json()
+    test_email = body.get("email", user["email"])
+    result = await send_email_sendgrid(test_email, "Nextcore Agent - Email Test", "<div style='font-family:sans-serif;'><h2 style='color:#d4a843;'>Email Configuration Successful!</h2><p>Your Nextcore Agent email integration is working correctly.</p><p style='color:#888;font-size:12px;'>Sent from Nextcore Agent Platform</p></div>")
+    return result
+
+# ═══════════════════════════════════════════
 # Leads Routes (with CSV Import/Export)
 # ═══════════════════════════════════════════
 @api_router.get("/leads")
@@ -534,6 +602,7 @@ async def export_leads_csv(request: Request):
 @api_router.post("/leads/import/csv")
 async def import_leads_csv(request: Request, file: UploadFile = File(...)):
     user = await get_current_user(request)
+    require_role(user, "manager")
     content = await file.read()
     text = content.decode("utf-8")
     reader = csv.DictReader(io.StringIO(text))
@@ -588,6 +657,7 @@ async def get_lead(lead_id: str, request: Request):
 @api_router.post("/leads")
 async def create_lead(input: LeadCreate, request: Request):
     user = await get_current_user(request)
+    require_role(user, "manager")
     lead_doc = {
         "id": str(uuid.uuid4()), "name": input.name, "email": input.email, "company": input.company,
         "industry": input.industry, "phone": input.phone, "linkedin_url": input.linkedin_url,
@@ -766,7 +836,8 @@ async def update_template(template_id: str, request: Request):
 
 @api_router.delete("/email-templates/{template_id}")
 async def delete_template(template_id: str, request: Request):
-    await get_current_user(request)
+    user = await get_current_user(request)
+    require_role(user, "manager")
     await db.email_templates.delete_one({"id": template_id})
     return {"message": "Template deleted"}
 
@@ -809,7 +880,8 @@ async def update_content(content_id: str, request: Request):
 
 @api_router.delete("/content/{content_id}")
 async def delete_content(content_id: str, request: Request):
-    await get_current_user(request)
+    user = await get_current_user(request)
+    require_role(user, "manager")
     await db.content.delete_one({"id": content_id})
     return {"message": "Content deleted"}
 
@@ -874,7 +946,8 @@ async def download_pdf(pdf_id: str, request: Request):
 
 @api_router.delete("/pdfs/{pdf_id}")
 async def delete_pdf(pdf_id: str, request: Request):
-    await get_current_user(request)
+    user = await get_current_user(request)
+    require_role(user, "manager")
     pdf_doc = await db.pdfs.find_one({"id": pdf_id})
     if pdf_doc:
         pdf_path = PDF_DIR / pdf_doc.get("filename", "")
@@ -1036,7 +1109,12 @@ async def seed_data():
 
     cred_path = Path("/app/memory/test_credentials.md")
     cred_path.parent.mkdir(parents=True, exist_ok=True)
-    cred_path.write_text(f"# Test Credentials\n\n## Admin\n- Email: {admin_email}\n- Password: {admin_password}\n- Role: admin\n\n## Auth Endpoints\n- POST /api/auth/register\n- POST /api/auth/login\n- GET /api/auth/me\n- POST /api/auth/logout\n")
+    cred_path.write_text(f"# Test Credentials\n\n## Admin\n- Email: {admin_email}\n- Password: {admin_password}\n- Role: admin\n\n## Manager\n- Email: manager@nextcore.com\n- Password: manager123\n- Role: manager\n\n## Auth Endpoints\n- POST /api/auth/register\n- POST /api/auth/login\n- GET /api/auth/me\n- POST /api/auth/logout\n\n## Admin Endpoints\n- GET /api/users (list all users)\n- PUT /api/users/:id/role (change role)\n- DELETE /api/users/:id (delete user)\n")
+    # Seed manager user
+    mgr_email = "manager@nextcore.com"
+    existing_mgr = await db.users.find_one({"email": mgr_email})
+    if not existing_mgr:
+        await db.users.insert_one({"email": mgr_email, "password_hash": hash_password("manager123"), "name": "Manager", "role": "manager", "created_at": datetime.now(timezone.utc)})
 
 @app.on_event("startup")
 async def startup():

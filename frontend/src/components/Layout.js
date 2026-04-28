@@ -1,6 +1,6 @@
 import { NavLink, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
-import { LayoutDashboard, Send, Mail, FileText, Users, GitBranch, BarChart3, Sparkles, FileDown, ChevronLeft, LogOut, Zap, Bell, X, UserPlus, MailOpen, MousePointerClick, MessageSquare } from 'lucide-react';
+import { LayoutDashboard, Send, Mail, FileText, Users, GitBranch, BarChart3, Sparkles, FileDown, ChevronLeft, LogOut, Zap, Bell, X, UserPlus, MailOpen, MousePointerClick, MessageSquare, Settings } from 'lucide-react';
 import { useState, useEffect, useRef, useCallback } from 'react';
 
 const navItems = [
@@ -13,6 +13,7 @@ const navItems = [
   { path: '/analytics', label: 'Analytics', icon: BarChart3 },
   { path: '/content-studio', label: 'Content Studio', icon: Sparkles },
   { path: '/pdf-tools', label: 'PDF Tools', icon: FileDown },
+  { path: '/settings', label: 'Settings', icon: Settings, adminOnly: true },
 ];
 
 const notifIcon = { lead_added: UserPlus, lead_imported: Users, outreach_sent: Send, email_sent: Mail, email_opened: MailOpen, email_clicked: MousePointerClick, email_replied: MessageSquare };
@@ -92,7 +93,7 @@ export default function Layout({ children }) {
         </div>
 
         <nav className="flex-1 py-3 px-2 space-y-0.5 overflow-y-auto">
-          {navItems.map(({ path, label, icon: Icon }) => (
+          {navItems.filter(item => !item.adminOnly || user?.role === 'admin').map(({ path, label, icon: Icon }) => (
             <NavLink key={path} to={path} data-testid={`nav-${label.toLowerCase().replace(/\s/g, '-')}`} className={({ isActive }) => `flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition-all ${isActive ? 'font-medium' : 'hover:opacity-80'}`} style={({ isActive }) => ({ background: isActive ? 'var(--nc-sidebar-active)' : 'transparent', color: isActive ? 'var(--nc-text)' : 'var(--nc-text-muted)' })}>
               <Icon size={18} className="shrink-0" />
               {!collapsed && <span>{label}</span>}

@@ -12,6 +12,7 @@ import Pipeline from './pages/Pipeline';
 import Analytics from './pages/Analytics';
 import ContentStudio from './pages/ContentStudio';
 import PdfTools from './pages/PdfTools';
+import Settings from './pages/Settings';
 import './index.css';
 
 function ProtectedRoute({ children }) {
@@ -44,6 +45,7 @@ function App() {
           <Route path="/analytics" element={<ProtectedRoute><Analytics /></ProtectedRoute>} />
           <Route path="/content-studio" element={<ProtectedRoute><ContentStudio /></ProtectedRoute>} />
           <Route path="/pdf-tools" element={<ProtectedRoute><PdfTools /></ProtectedRoute>} />
+          <Route path="/settings" element={<ProtectedRoute><Settings /></ProtectedRoute>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </AuthProvider>

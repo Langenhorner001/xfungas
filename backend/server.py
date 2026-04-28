@@ -4,16 +4,20 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends
+from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, WebSocket, WebSocketDisconnect, UploadFile, File
+from fastapi.responses import StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from bson import ObjectId
 import os
 import logging
 import bcrypt
-import jwt
+import jwt as pyjwt
 import uuid
-import secrets
+import io
+import csv
+import json
+import asyncio
 from datetime import datetime, timezone, timedelta
 from pydantic import BaseModel, Field
 from typing import List, Optional
@@ -32,7 +36,49 @@ JWT_ALGORITHM = "HS256"
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-# ─── Password Helpers ───
+# ═══════════════════════════════════════════
+# WebSocket Notification Manager
+# ═══════════════════════════════════════════
+class NotificationManager:
+    def __init__(self):
+        self.active_connections: list[WebSocket] = []
+        self.notification_log: list[dict] = []
+
+    async def connect(self, websocket: WebSocket):
+        await websocket.accept()
+        self.active_connections.append(websocket)
+
+    def disconnect(self, websocket: WebSocket):
+        if websocket in self.active_connections:
+            self.active_connections.remove(websocket)
+
+    async def broadcast(self, notification: dict):
+        notification["id"] = str(uuid.uuid4())
+        notification["timestamp"] = datetime.now(timezone.utc).isoformat()
+        self.notification_log.append(notification)
+        # Keep only last 100 notifications
+        if len(self.notification_log) > 100:
+            self.notification_log = self.notification_log[-100:]
+        # Store in DB
+        await db.notifications.insert_one({**notification, "_id_str": notification["id"]})
+        # Broadcast to all connected clients
+        disconnected = []
+        for connection in self.active_connections:
+            try:
+                await connection.send_json(notification)
+            except Exception:
+                disconnected.append(connection)
+        for conn in disconnected:
+            self.disconnect(conn)
+
+    def get_recent(self, limit=20):
+        return self.notification_log[-limit:]
+
+notifier = NotificationManager()
+
+# ═══════════════════════════════════════════
+# Password Helpers
+# ═══════════════════════════════════════════
 def hash_password(password: str) -> str:
     return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
@@ -44,11 +90,11 @@ def get_jwt_secret():
 
 def create_access_token(user_id: str, email: str) -> str:
     payload = {"sub": user_id, "email": email, "exp": datetime.now(timezone.utc) + timedelta(hours=24), "type": "access"}
-    return jwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALGORITHM)
+    return pyjwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALGORITHM)
 
 def create_refresh_token(user_id: str) -> str:
     payload = {"sub": user_id, "exp": datetime.now(timezone.utc) + timedelta(days=7), "type": "refresh"}
-    return jwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALGORITHM)
+    return pyjwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALGORITHM)
 
 async def get_current_user(request: Request) -> dict:
     token = request.cookies.get("access_token")
@@ -59,7 +105,7 @@ async def get_current_user(request: Request) -> dict:
     if not token:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        payload = jwt.decode(token, get_jwt_secret(), algorithms=[JWT_ALGORITHM])
+        payload = pyjwt.decode(token, get_jwt_secret(), algorithms=[JWT_ALGORITHM])
         if payload.get("type") != "access":
             raise HTTPException(status_code=401, detail="Invalid token type")
         user = await db.users.find_one({"_id": ObjectId(payload["sub"])})
@@ -68,12 +114,249 @@ async def get_current_user(request: Request) -> dict:
         user["_id"] = str(user["_id"])
         user.pop("password_hash", None)
         return user
-    except jwt.ExpiredSignatureError:
+    except pyjwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token expired")
-    except jwt.InvalidTokenError:
+    except pyjwt.InvalidTokenError:
         raise HTTPException(status_code=401, detail="Invalid token")
 
-# ─── Models ───
+# ═══════════════════════════════════════════
+# SendGrid Email Service
+# ═══════════════════════════════════════════
+async def send_email_sendgrid(to_email: str, subject: str, html_content: str) -> dict:
+    """Send email via SendGrid. Falls back to simulation if no API key."""
+    sendgrid_key = os.environ.get("SENDGRID_API_KEY", "")
+    sender_email = os.environ.get("SENDER_EMAIL", "noreply@nextcore.agent")
+
+    if sendgrid_key and sendgrid_key != "your_sendgrid_api_key_here":
+        try:
+            from sendgrid import SendGridAPIClient
+            from sendgrid.helpers.mail import Mail
+            message = Mail(from_email=sender_email, to_emails=to_email, subject=subject, html_content=html_content)
+            sg = SendGridAPIClient(sendgrid_key)
+            response = sg.send(message)
+            logger.info(f"SendGrid email sent to {to_email}, status: {response.status_code}")
+            return {"status": "sent", "provider": "sendgrid", "status_code": response.status_code}
+        except Exception as e:
+            logger.error(f"SendGrid error: {e}")
+            return {"status": "failed", "provider": "sendgrid", "error": str(e)}
+    else:
+        # Simulation mode - log the email
+        logger.info(f"[SIMULATED EMAIL] To: {to_email} | Subject: {subject}")
+        return {"status": "simulated", "provider": "simulation", "note": "Add SENDGRID_API_KEY to .env for real sending"}
+
+# ═══════════════════════════════════════════
+# PDF Generation with ReportLab
+# ═══════════════════════════════════════════
+def generate_branded_pdf(doc_name: str, doc_type: str, company: str, industry: str, lead_name: str) -> bytes:
+    """Generate a branded Nextcore Agent PDF document."""
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib.colors import HexColor
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import inch
+    from reportlab.lib.enums import TA_CENTER, TA_LEFT
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=letter, topMargin=0.5*inch, bottomMargin=0.5*inch, leftMargin=0.75*inch, rightMargin=0.75*inch)
+
+    styles = getSampleStyleSheet()
+    gold = HexColor('#d4a843')
+    dark_bg = HexColor('#0a0e17')
+    dark_surface = HexColor('#111827')
+    white = HexColor('#e8edf5')
+    muted = HexColor('#8896a8')
+
+    # Custom styles
+    title_style = ParagraphStyle('CustomTitle', parent=styles['Title'], fontSize=24, textColor=HexColor('#1a1a2e'), spaceAfter=6, fontName='Helvetica-Bold')
+    subtitle_style = ParagraphStyle('CustomSubtitle', parent=styles['Normal'], fontSize=12, textColor=HexColor('#555577'), spaceAfter=20)
+    heading_style = ParagraphStyle('CustomHeading', parent=styles['Heading2'], fontSize=16, textColor=HexColor('#1a1a2e'), spaceBefore=20, spaceAfter=10, fontName='Helvetica-Bold')
+    body_style = ParagraphStyle('CustomBody', parent=styles['Normal'], fontSize=11, textColor=HexColor('#333344'), leading=16)
+    small_style = ParagraphStyle('Small', parent=styles['Normal'], fontSize=9, textColor=HexColor('#777799'))
+    center_style = ParagraphStyle('Center', parent=styles['Normal'], fontSize=10, textColor=HexColor('#777799'), alignment=TA_CENTER)
+
+    elements = []
+
+    # Header bar
+    header_data = [['NEXTCORE AGENT', doc_type.upper()]]
+    header_table = Table(header_data, colWidths=[4*inch, 3*inch])
+    header_table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, -1), HexColor('#1a1a2e')),
+        ('TEXTCOLOR', (0, 0), (0, 0), gold),
+        ('TEXTCOLOR', (1, 0), (1, 0), HexColor('#e8edf5')),
+        ('FONTNAME', (0, 0), (0, 0), 'Helvetica-Bold'),
+        ('FONTNAME', (1, 0), (1, 0), 'Helvetica'),
+        ('FONTSIZE', (0, 0), (0, 0), 14),
+        ('FONTSIZE', (1, 0), (1, 0), 10),
+        ('ALIGN', (1, 0), (1, 0), 'RIGHT'),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('TOPPADDING', (0, 0), (-1, -1), 12),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 12),
+        ('LEFTPADDING', (0, 0), (0, 0), 15),
+        ('RIGHTPADDING', (1, 0), (1, 0), 15),
+    ]))
+    elements.append(header_table)
+    elements.append(Spacer(1, 20))
+
+    # Document title
+    elements.append(Paragraph(doc_name, title_style))
+    date_str = datetime.now(timezone.utc).strftime("%B %d, %Y")
+    elements.append(Paragraph(f"Generated on {date_str}", subtitle_style))
+
+    # Gold divider
+    divider_data = [[''] ]
+    divider_table = Table(divider_data, colWidths=[7*inch])
+    divider_table.setStyle(TableStyle([('BACKGROUND', (0, 0), (-1, -1), gold), ('TOPPADDING', (0, 0), (-1, -1), 0), ('BOTTOMPADDING', (0, 0), (-1, -1), 0)]))
+    elements.append(divider_table)
+    elements.append(Spacer(1, 15))
+
+    # Document details table
+    details = []
+    if company:
+        details.append(['Company:', company])
+    if industry:
+        details.append(['Industry:', industry])
+    if lead_name:
+        details.append(['Lead:', lead_name])
+    details.append(['Document Type:', doc_type.capitalize()])
+    details.append(['Reference ID:', str(uuid.uuid4())[:8].upper()])
+
+    if details:
+        detail_table = Table(details, colWidths=[1.5*inch, 5.5*inch])
+        detail_table.setStyle(TableStyle([
+            ('FONTNAME', (0, 0), (0, -1), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, -1), 10),
+            ('TEXTCOLOR', (0, 0), (0, -1), HexColor('#1a1a2e')),
+            ('TEXTCOLOR', (1, 0), (1, -1), HexColor('#333344')),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
+            ('TOPPADDING', (0, 0), (-1, -1), 6),
+            ('LINEBELOW', (0, -1), (-1, -1), 0.5, HexColor('#ddddee')),
+        ]))
+        elements.append(detail_table)
+        elements.append(Spacer(1, 20))
+
+    # Content sections based on doc type
+    if doc_type == "report":
+        elements.append(Paragraph("Executive Summary", heading_style))
+        elements.append(Paragraph(f"This report provides a comprehensive analysis of {company or 'operations'} performance metrics, key findings, and strategic recommendations for the {industry or 'target'} sector. Our data-driven approach ensures actionable insights for decision-makers.", body_style))
+        elements.append(Spacer(1, 10))
+        elements.append(Paragraph("Key Metrics", heading_style))
+        metrics = [['Metric', 'Value', 'Change', 'Status'],
+                   ['Conversion Rate', '13.6%', '+3.2%', 'Improving'],
+                   ['Lead Score Avg', '54.2', '+8.1', 'On Track'],
+                   ['Response Rate', '42%', '+5%', 'Improving'],
+                   ['Campaign ROI', '3.2x', '+0.4x', 'Exceeding']]
+        metric_table = Table(metrics, colWidths=[2*inch, 1.5*inch, 1.5*inch, 2*inch])
+        metric_table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), HexColor('#1a1a2e')),
+            ('TEXTCOLOR', (0, 0), (-1, 0), HexColor('#ffffff')),
+            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, -1), 10),
+            ('ALIGN', (1, 0), (-1, -1), 'CENTER'),
+            ('GRID', (0, 0), (-1, -1), 0.5, HexColor('#ddddee')),
+            ('ROWBACKGROUNDS', (0, 1), (-1, -1), [HexColor('#ffffff'), HexColor('#f8f8fc')]),
+            ('TOPPADDING', (0, 0), (-1, -1), 8),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
+        ]))
+        elements.append(metric_table)
+        elements.append(Spacer(1, 15))
+        elements.append(Paragraph("Recommendations", heading_style))
+        elements.append(Paragraph("1. Increase LinkedIn outreach frequency by 20% to capitalize on high response rates.", body_style))
+        elements.append(Paragraph("2. Implement A/B testing on email subject lines to improve open rates.", body_style))
+        elements.append(Paragraph("3. Focus resources on Ad Tech and Healthcare sectors showing highest conversion potential.", body_style))
+
+    elif doc_type == "contract":
+        elements.append(Paragraph("Service Agreement", heading_style))
+        elements.append(Paragraph(f"This Service Agreement ('Agreement') is entered into between Nextcore Agent ('Provider') and {company or 'Client'} ('Client') for the provision of multi-channel outreach and analytics services.", body_style))
+        elements.append(Spacer(1, 10))
+        elements.append(Paragraph("Scope of Services", heading_style))
+        elements.append(Paragraph("Provider shall deliver the following services:", body_style))
+        elements.append(Paragraph("- Multi-channel lead outreach (Email, LinkedIn, WhatsApp, Phone)", body_style))
+        elements.append(Paragraph("- AI-powered email tracking and engagement scoring", body_style))
+        elements.append(Paragraph("- Analytics dashboard with predictive insights", body_style))
+        elements.append(Paragraph("- Content generation for marketing campaigns", body_style))
+        elements.append(Spacer(1, 10))
+        elements.append(Paragraph("Terms & Conditions", heading_style))
+        elements.append(Paragraph("This agreement shall be effective for a period of 12 months from the date of execution. Either party may terminate this agreement with 30 days written notice.", body_style))
+
+    elif doc_type == "proposal":
+        elements.append(Paragraph("Business Proposal", heading_style))
+        elements.append(Paragraph(f"Dear {lead_name or 'Valued Partner'},", body_style))
+        elements.append(Spacer(1, 6))
+        elements.append(Paragraph(f"We are pleased to present this proposal for {company or 'your organization'} to leverage Nextcore Agent's multi-channel outreach platform. Our solution is specifically designed for the {industry or 'B2B'} sector.", body_style))
+        elements.append(Spacer(1, 10))
+        elements.append(Paragraph("Proposed Solution", heading_style))
+        pricing = [['Tier', 'Features', 'Monthly Cost'],
+                   ['Starter', 'Email + LinkedIn outreach, Basic analytics', '$299/mo'],
+                   ['Professional', 'All channels, AI content, PDF tools', '$599/mo'],
+                   ['Enterprise', 'Custom integrations, Dedicated support', '$999/mo']]
+        pricing_table = Table(pricing, colWidths=[1.5*inch, 3.5*inch, 2*inch])
+        pricing_table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), gold),
+            ('TEXTCOLOR', (0, 0), (-1, 0), HexColor('#1a1a2e')),
+            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, -1), 10),
+            ('GRID', (0, 0), (-1, -1), 0.5, HexColor('#ddddee')),
+            ('ROWBACKGROUNDS', (0, 1), (-1, -1), [HexColor('#ffffff'), HexColor('#f8f8fc')]),
+            ('TOPPADDING', (0, 0), (-1, -1), 8),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
+        ]))
+        elements.append(pricing_table)
+
+    elif doc_type == "invoice":
+        elements.append(Paragraph("Invoice", heading_style))
+        inv_num = f"INV-{datetime.now().strftime('%Y%m')}-{random.randint(100,999)}"
+        elements.append(Paragraph(f"Invoice Number: {inv_num}", body_style))
+        elements.append(Paragraph(f"Bill To: {company or 'Client'}", body_style))
+        elements.append(Spacer(1, 10))
+        items = [['Description', 'Qty', 'Unit Price', 'Total'],
+                 ['Multi-channel Outreach License', '1', '$599.00', '$599.00'],
+                 ['AI Content Generation Add-on', '1', '$199.00', '$199.00'],
+                 ['PDF Tools Module', '1', '$99.00', '$99.00'],
+                 ['', '', 'Subtotal:', '$897.00'],
+                 ['', '', 'Tax (10%):', '$89.70'],
+                 ['', '', 'Total:', '$986.70']]
+        inv_table = Table(items, colWidths=[3*inch, 1*inch, 1.5*inch, 1.5*inch])
+        inv_table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), HexColor('#1a1a2e')),
+            ('TEXTCOLOR', (0, 0), (-1, 0), HexColor('#ffffff')),
+            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+            ('FONTNAME', (2, -3), (2, -1), 'Helvetica-Bold'),
+            ('FONTNAME', (3, -1), (3, -1), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, -1), 10),
+            ('ALIGN', (1, 0), (-1, -1), 'RIGHT'),
+            ('GRID', (0, 0), (-1, -4), 0.5, HexColor('#ddddee')),
+            ('LINEABOVE', (2, -3), (-1, -3), 1, HexColor('#ddddee')),
+            ('LINEABOVE', (2, -1), (-1, -1), 1.5, HexColor('#1a1a2e')),
+            ('TOPPADDING', (0, 0), (-1, -1), 8),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
+        ]))
+        elements.append(inv_table)
+    else:
+        elements.append(Paragraph("Document Content", heading_style))
+        elements.append(Paragraph(f"This is a {doc_type} document for {company or 'the client'} in the {industry or 'target'} industry.", body_style))
+
+    # Footer
+    elements.append(Spacer(1, 30))
+    footer_data = [['Nextcore Agent - Multi-channel Outreach & Analytics Platform']]
+    footer_table = Table(footer_data, colWidths=[7*inch])
+    footer_table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, -1), HexColor('#f0f0f5')),
+        ('TEXTCOLOR', (0, 0), (-1, -1), HexColor('#777799')),
+        ('FONTSIZE', (0, 0), (-1, -1), 8),
+        ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+        ('TOPPADDING', (0, 0), (-1, -1), 8),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
+    ]))
+    elements.append(footer_table)
+
+    doc.build(elements)
+    buffer.seek(0)
+    return buffer.getvalue()
+
+
+# ═══════════════════════════════════════════
+# Models
+# ═══════════════════════════════════════════
 class RegisterInput(BaseModel):
     name: str
     email: str
@@ -116,7 +399,55 @@ class PdfCreate(BaseModel):
     lead_name: Optional[str] = ""
     tags: Optional[list] = []
 
-# ─── Auth Routes ───
+class EmailSendInput(BaseModel):
+    lead_id: str
+    subject: str
+    message: str
+
+# ═══════════════════════════════════════════
+# WebSocket Endpoint
+# ═══════════════════════════════════════════
+@app.websocket("/ws/notifications")
+async def websocket_notifications(websocket: WebSocket):
+    await notifier.connect(websocket)
+    try:
+        # Send recent notifications on connect
+        recent = notifier.get_recent(20)
+        for n in recent:
+            try:
+                await websocket.send_json(n)
+            except Exception:
+                break
+        # Keep connection alive
+        while True:
+            data = await websocket.receive_text()
+            # Client can send ping/pong
+            if data == "ping":
+                await websocket.send_text("pong")
+    except WebSocketDisconnect:
+        notifier.disconnect(websocket)
+
+# ═══════════════════════════════════════════
+# Notifications endpoint (REST fallback)
+# ═══════════════════════════════════════════
+@api_router.get("/notifications")
+async def get_notifications(request: Request):
+    await get_current_user(request)
+    notifications = await db.notifications.find({}, {"_id": 0}).sort("timestamp", -1).to_list(50)
+    return notifications
+
+@api_router.post("/notifications/mark-read")
+async def mark_notifications_read(request: Request):
+    await get_current_user(request)
+    body = await request.json()
+    ids = body.get("ids", [])
+    if ids:
+        await db.notifications.update_many({"id": {"$in": ids}}, {"$set": {"read": True}})
+    return {"message": "Marked as read"}
+
+# ═══════════════════════════════════════════
+# Auth Routes
+# ═══════════════════════════════════════════
 @api_router.get("/")
 async def root():
     return {"message": "Nextcore Agent API"}
@@ -127,13 +458,7 @@ async def register(input: RegisterInput, response: Response):
     existing = await db.users.find_one({"email": email})
     if existing:
         raise HTTPException(status_code=400, detail="Email already registered")
-    user_doc = {
-        "email": email,
-        "name": input.name,
-        "password_hash": hash_password(input.password),
-        "role": "user",
-        "created_at": datetime.now(timezone.utc)
-    }
+    user_doc = {"email": email, "name": input.name, "password_hash": hash_password(input.password), "role": "user", "created_at": datetime.now(timezone.utc)}
     result = await db.users.insert_one(user_doc)
     user_id = str(result.inserted_id)
     access_token = create_access_token(user_id, email)
@@ -157,8 +482,7 @@ async def login(input: LoginInput, response: Response):
 
 @api_router.get("/auth/me")
 async def get_me(request: Request):
-    user = await get_current_user(request)
-    return user
+    return await get_current_user(request)
 
 @api_router.post("/auth/logout")
 async def logout(response: Response):
@@ -166,7 +490,9 @@ async def logout(response: Response):
     response.delete_cookie("refresh_token", path="/")
     return {"message": "Logged out"}
 
-# ─── Leads Routes ───
+# ═══════════════════════════════════════════
+# Leads Routes (with CSV Import/Export)
+# ═══════════════════════════════════════════
 @api_router.get("/leads")
 async def get_leads(request: Request, status: Optional[str] = None, industry: Optional[str] = None, search: Optional[str] = None):
     await get_current_user(request)
@@ -176,13 +502,80 @@ async def get_leads(request: Request, status: Optional[str] = None, industry: Op
     if industry:
         query["industry"] = industry
     if search:
-        query["$or"] = [
-            {"name": {"$regex": search, "$options": "i"}},
-            {"email": {"$regex": search, "$options": "i"}},
-            {"company": {"$regex": search, "$options": "i"}}
-        ]
+        query["$or"] = [{"name": {"$regex": search, "$options": "i"}}, {"email": {"$regex": search, "$options": "i"}}, {"company": {"$regex": search, "$options": "i"}}]
     leads = await db.leads.find(query, {"_id": 0}).sort("score", -1).to_list(1000)
     return leads
+
+@api_router.get("/leads/export/csv")
+async def export_leads_csv(request: Request):
+    await get_current_user(request)
+    leads = await db.leads.find({}, {"_id": 0}).sort("score", -1).to_list(10000)
+    output = io.StringIO()
+    writer = csv.DictWriter(output, fieldnames=["name", "email", "company", "industry", "phone", "linkedin_url", "status", "score"])
+    writer.writeheader()
+    for lead in leads:
+        writer.writerow({
+            "name": lead.get("name", ""),
+            "email": lead.get("email", ""),
+            "company": lead.get("company", ""),
+            "industry": lead.get("industry", ""),
+            "phone": lead.get("phone", ""),
+            "linkedin_url": lead.get("linkedin_url", ""),
+            "status": lead.get("status", ""),
+            "score": lead.get("score", 0),
+        })
+    output.seek(0)
+    return StreamingResponse(
+        io.BytesIO(output.getvalue().encode("utf-8")),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=nextcore_leads_export.csv"}
+    )
+
+@api_router.post("/leads/import/csv")
+async def import_leads_csv(request: Request, file: UploadFile = File(...)):
+    user = await get_current_user(request)
+    content = await file.read()
+    text = content.decode("utf-8")
+    reader = csv.DictReader(io.StringIO(text))
+    imported = 0
+    errors = []
+    for i, row in enumerate(reader):
+        try:
+            name = row.get("name", "").strip()
+            email = row.get("email", "").strip()
+            company = row.get("company", "").strip()
+            industry = row.get("industry", "").strip()
+            if not name or not email:
+                errors.append(f"Row {i+2}: name and email are required")
+                continue
+            # Check for duplicate
+            existing = await db.leads.find_one({"email": email})
+            if existing:
+                errors.append(f"Row {i+2}: {email} already exists")
+                continue
+            lead_doc = {
+                "id": str(uuid.uuid4()),
+                "name": name,
+                "email": email,
+                "company": company,
+                "industry": industry,
+                "phone": row.get("phone", "").strip(),
+                "linkedin_url": row.get("linkedin_url", "").strip(),
+                "status": row.get("status", "new").strip() or "new",
+                "score": int(row.get("score", 0) or 0),
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "created_by": user["email"],
+                "outreach_history": [],
+                "email_tracking": {"status": "none", "opens": 0, "clicks": 0, "replies": 0}
+            }
+            await db.leads.insert_one(lead_doc)
+            imported += 1
+        except Exception as e:
+            errors.append(f"Row {i+2}: {str(e)}")
+    # Notify about import
+    if imported > 0:
+        await notifier.broadcast({"type": "lead_imported", "message": f"{imported} leads imported via CSV", "count": imported, "by": user["email"]})
+    return {"imported": imported, "errors": errors}
 
 @api_router.get("/leads/{lead_id}")
 async def get_lead(lead_id: str, request: Request):
@@ -196,22 +589,16 @@ async def get_lead(lead_id: str, request: Request):
 async def create_lead(input: LeadCreate, request: Request):
     user = await get_current_user(request)
     lead_doc = {
-        "id": str(uuid.uuid4()),
-        "name": input.name,
-        "email": input.email,
-        "company": input.company,
-        "industry": input.industry,
-        "phone": input.phone,
-        "linkedin_url": input.linkedin_url,
-        "status": "new",
-        "score": random.randint(10, 50),
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "created_by": user["email"],
-        "outreach_history": [],
-        "email_tracking": {"status": "none", "opens": 0, "clicks": 0, "replies": 0}
+        "id": str(uuid.uuid4()), "name": input.name, "email": input.email, "company": input.company,
+        "industry": input.industry, "phone": input.phone, "linkedin_url": input.linkedin_url,
+        "status": "new", "score": random.randint(10, 50),
+        "created_at": datetime.now(timezone.utc).isoformat(), "created_by": user["email"],
+        "outreach_history": [], "email_tracking": {"status": "none", "opens": 0, "clicks": 0, "replies": 0}
     }
     await db.leads.insert_one(lead_doc)
     lead_doc.pop("_id", None)
+    # Notify
+    await notifier.broadcast({"type": "lead_added", "message": f"New lead added: {input.name} ({input.company})", "lead_name": input.name, "company": input.company, "by": user["email"]})
     return lead_doc
 
 @api_router.put("/leads/{lead_id}/status")
@@ -232,15 +619,16 @@ async def delete_lead(lead_id: str, request: Request):
     await db.leads.delete_one({"id": lead_id})
     return {"message": "Lead deleted"}
 
-# ─── Outreach Routes ───
+# ═══════════════════════════════════════════
+# Outreach Routes (with email sending + notifications)
+# ═══════════════════════════════════════════
 @api_router.get("/outreach")
 async def get_outreach(request: Request, channel: Optional[str] = None):
     await get_current_user(request)
     query = {}
     if channel:
         query["channel"] = channel
-    outreach = await db.outreach.find(query, {"_id": 0}).sort("sent_at", -1).to_list(1000)
-    return outreach
+    return await db.outreach.find(query, {"_id": 0}).sort("sent_at", -1).to_list(1000)
 
 @api_router.post("/outreach")
 async def create_outreach(input: OutreachCreate, request: Request):
@@ -248,57 +636,86 @@ async def create_outreach(input: OutreachCreate, request: Request):
     lead = await db.leads.find_one({"id": input.lead_id}, {"_id": 0})
     if not lead:
         raise HTTPException(status_code=404, detail="Lead not found")
+
     outreach_doc = {
-        "id": str(uuid.uuid4()),
-        "lead_id": input.lead_id,
-        "channel": input.channel,
-        "message": input.message,
-        "subject": input.subject,
-        "status": "sent",
-        "sent_at": datetime.now(timezone.utc).isoformat(),
-        "sent_by": user["email"],
-        "response": None,
-        "response_at": None
+        "id": str(uuid.uuid4()), "lead_id": input.lead_id, "channel": input.channel,
+        "message": input.message, "subject": input.subject, "status": "sent",
+        "sent_at": datetime.now(timezone.utc).isoformat(), "sent_by": user["email"],
+        "response": None, "response_at": None
     }
     await db.outreach.insert_one(outreach_doc)
     outreach_doc.pop("_id", None)
-    # Update lead outreach history
     await db.leads.update_one({"id": input.lead_id}, {"$push": {"outreach_history": {"channel": input.channel, "status": "sent", "date": datetime.now(timezone.utc).isoformat()}}})
-    # If email, also create email tracking record
+
+    # If email channel, create tracking record AND send via SendGrid
     if input.channel == "email":
         email_doc = {
-            "id": str(uuid.uuid4()),
-            "lead_id": input.lead_id,
-            "subject": input.subject or "No Subject",
-            "body": f"<p>{input.message}</p>",
-            "to_email": lead.get("email", ""),
-            "status": "sent",
-            "opens": 0,
-            "clicks": 0,
-            "replies": 0,
-            "score": 0,
-            "sent_at": datetime.now(timezone.utc).isoformat(),
-            "sent_by": user["email"]
+            "id": str(uuid.uuid4()), "lead_id": input.lead_id,
+            "subject": input.subject or "No Subject", "body": f"<p>{input.message}</p>",
+            "to_email": lead.get("email", ""), "status": "sent",
+            "opens": 0, "clicks": 0, "replies": 0, "score": 0,
+            "sent_at": datetime.now(timezone.utc).isoformat(), "sent_by": user["email"]
         }
         await db.emails.insert_one(email_doc)
+        # Send real email
+        result = await send_email_sendgrid(lead.get("email", ""), input.subject or "Nextcore Outreach", f"<div style='font-family:sans-serif;'><p>{input.message}</p><br><p style='color:#888;font-size:12px;'>Sent via Nextcore Agent</p></div>")
+        if result["status"] == "sent":
+            await db.emails.update_one({"id": email_doc["id"]}, {"$set": {"status": "delivered"}})
+
+    # Notify
+    await notifier.broadcast({"type": "outreach_sent", "message": f"{input.channel.capitalize()} outreach sent to {lead['name']}", "channel": input.channel, "lead_name": lead["name"], "by": user["email"]})
     return outreach_doc
 
-# ─── Email Tracking Routes ───
+# ═══════════════════════════════════════════
+# Send Direct Email Route
+# ═══════════════════════════════════════════
+@api_router.post("/emails/send")
+async def send_direct_email(input: EmailSendInput, request: Request):
+    user = await get_current_user(request)
+    lead = await db.leads.find_one({"id": input.lead_id}, {"_id": 0})
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+
+    html_content = f"""<div style='font-family:sans-serif;max-width:600px;margin:0 auto;'>
+    <div style='background:#1a1a2e;padding:15px 20px;border-radius:8px 8px 0 0;'>
+        <span style='color:#d4a843;font-weight:bold;font-size:16px;'>Nextcore Agent</span>
+    </div>
+    <div style='padding:20px;background:#ffffff;border:1px solid #eee;border-top:none;border-radius:0 0 8px 8px;'>
+        <p>{input.message}</p>
+    </div>
+    <p style='color:#888;font-size:11px;text-align:center;margin-top:10px;'>Sent via Nextcore Agent Platform</p>
+    </div>"""
+
+    result = await send_email_sendgrid(lead["email"], input.subject, html_content)
+
+    # Track the email
+    email_doc = {
+        "id": str(uuid.uuid4()), "lead_id": input.lead_id,
+        "subject": input.subject, "body": html_content, "to_email": lead["email"],
+        "status": "delivered" if result["status"] == "sent" else "sent",
+        "opens": 0, "clicks": 0, "replies": 0, "score": 0,
+        "sent_at": datetime.now(timezone.utc).isoformat(), "sent_by": user["email"],
+        "send_result": result
+    }
+    await db.emails.insert_one(email_doc)
+    await notifier.broadcast({"type": "email_sent", "message": f"Email sent to {lead['name']} ({lead['email']})", "lead_name": lead["name"], "email": lead["email"], "by": user["email"]})
+    email_doc.pop("_id", None)
+    return {"email": email_doc, "send_result": result}
+
+# ═══════════════════════════════════════════
+# Email Tracking Routes (with notifications)
+# ═══════════════════════════════════════════
 @api_router.get("/emails")
 async def get_emails(request: Request, search: Optional[str] = None):
     await get_current_user(request)
     query = {}
     if search:
-        query["$or"] = [
-            {"subject": {"$regex": search, "$options": "i"}},
-            {"to_email": {"$regex": search, "$options": "i"}}
-        ]
-    emails = await db.emails.find(query, {"_id": 0}).sort("sent_at", -1).to_list(1000)
-    return emails
+        query["$or"] = [{"subject": {"$regex": search, "$options": "i"}}, {"to_email": {"$regex": search, "$options": "i"}}]
+    return await db.emails.find(query, {"_id": 0}).sort("sent_at", -1).to_list(1000)
 
 @api_router.post("/emails/{email_id}/simulate/{action}")
 async def simulate_email_action(email_id: str, action: str, request: Request):
-    await get_current_user(request)
+    user = await get_current_user(request)
     email = await db.emails.find_one({"id": email_id})
     if not email:
         raise HTTPException(status_code=404, detail="Email not found")
@@ -316,28 +733,23 @@ async def simulate_email_action(email_id: str, action: str, request: Request):
     else:
         raise HTTPException(status_code=400, detail="Invalid action")
     await db.emails.update_one({"id": email_id}, {"$set": updates})
+    # Notify on open/click/reply
+    if action in ["open", "click", "reply"]:
+        await notifier.broadcast({"type": f"email_{action}ed", "message": f"Email to {email.get('to_email','')} was {action}ed", "email_to": email.get("to_email", ""), "subject": email.get("subject", ""), "action": action})
     return {"message": f"Email {action} simulated"}
 
-# ─── Email Templates Routes ───
+# ═══════════════════════════════════════════
+# Email Templates Routes
+# ═══════════════════════════════════════════
 @api_router.get("/email-templates")
 async def get_templates(request: Request):
     await get_current_user(request)
-    templates = await db.email_templates.find({}, {"_id": 0}).sort("created_at", -1).to_list(100)
-    return templates
+    return await db.email_templates.find({}, {"_id": 0}).sort("created_at", -1).to_list(100)
 
 @api_router.post("/email-templates")
 async def create_template(input: TemplateCreate, request: Request):
     user = await get_current_user(request)
-    template_doc = {
-        "id": str(uuid.uuid4()),
-        "name": input.name,
-        "subject": input.subject,
-        "blocks": input.blocks,
-        "industry": input.industry,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-        "created_by": user["email"]
-    }
+    template_doc = {"id": str(uuid.uuid4()), "name": input.name, "subject": input.subject, "blocks": input.blocks, "industry": input.industry, "created_at": datetime.now(timezone.utc).isoformat(), "updated_at": datetime.now(timezone.utc).isoformat(), "created_by": user["email"]}
     await db.email_templates.insert_one(template_doc)
     template_doc.pop("_id", None)
     return template_doc
@@ -358,17 +770,17 @@ async def delete_template(template_id: str, request: Request):
     await db.email_templates.delete_one({"id": template_id})
     return {"message": "Template deleted"}
 
-# ─── Content Studio Routes ───
+# ═══════════════════════════════════════════
+# Content Studio Routes
+# ═══════════════════════════════════════════
 @api_router.get("/content")
 async def get_content(request: Request):
     await get_current_user(request)
-    content = await db.content.find({}, {"_id": 0}).sort("created_at", -1).to_list(100)
-    return content
+    return await db.content.find({}, {"_id": 0}).sort("created_at", -1).to_list(100)
 
 @api_router.post("/content/generate")
 async def generate_content(input: ContentCreate, request: Request):
     user = await get_current_user(request)
-    # Use Claude via emergentintegrations
     try:
         from emergentintegrations.llm.chat import LlmChat, UserMessage
         api_key = os.environ.get("EMERGENT_LLM_KEY", "")
@@ -377,23 +789,11 @@ async def generate_content(input: ContentCreate, request: Request):
         type_map = {"post": "LinkedIn post", "script": "marketing script", "video_prompt": "video scene prompt", "email": "outreach email"}
         content_type = type_map.get(input.type, input.type)
         prompt_text = f"Create a {content_type} for the {input.industry} industry. Prompt: {input.prompt}. Keep it professional and concise."
-        user_msg = UserMessage(text=prompt_text)
-        generated = await chat.send_message(user_msg)
+        generated = await chat.send_message(UserMessage(text=prompt_text))
     except Exception as e:
         logger.error(f"AI generation error: {e}")
         generated = f"[AI Generated] Sample {input.type} content for {input.industry}: {input.prompt}"
-    content_doc = {
-        "id": str(uuid.uuid4()),
-        "type": input.type,
-        "prompt": input.prompt,
-        "content": generated,
-        "industry": input.industry,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "created_by": user["email"],
-        "status": "draft",
-        "scheduled_at": None,
-        "platform": None
-    }
+    content_doc = {"id": str(uuid.uuid4()), "type": input.type, "prompt": input.prompt, "content": generated, "industry": input.industry, "created_at": datetime.now(timezone.utc).isoformat(), "created_by": user["email"], "status": "draft", "scheduled_at": None, "platform": None}
     await db.content.insert_one(content_doc)
     content_doc.pop("_id", None)
     return content_doc
@@ -413,48 +813,79 @@ async def delete_content(content_id: str, request: Request):
     await db.content.delete_one({"id": content_id})
     return {"message": "Content deleted"}
 
-# ─── PDF Routes ───
+# ═══════════════════════════════════════════
+# PDF Routes (with actual PDF generation + download)
+# ═══════════════════════════════════════════
+PDF_DIR = ROOT_DIR / "generated_pdfs"
+PDF_DIR.mkdir(exist_ok=True)
+
 @api_router.get("/pdfs")
 async def get_pdfs(request: Request, search: Optional[str] = None):
     await get_current_user(request)
     query = {}
     if search:
-        query["$or"] = [
-            {"name": {"$regex": search, "$options": "i"}},
-            {"tags": {"$regex": search, "$options": "i"}}
-        ]
-    pdfs = await db.pdfs.find(query, {"_id": 0}).sort("created_at", -1).to_list(100)
-    return pdfs
+        query["$or"] = [{"name": {"$regex": search, "$options": "i"}}, {"tags": {"$regex": search, "$options": "i"}}]
+    return await db.pdfs.find(query, {"_id": 0}).sort("created_at", -1).to_list(100)
 
 @api_router.post("/pdfs/generate")
-async def generate_pdf(input: PdfCreate, request: Request):
+async def generate_pdf_endpoint(input: PdfCreate, request: Request):
     user = await get_current_user(request)
+    pdf_id = str(uuid.uuid4())
+    filename = f"{pdf_id}.pdf"
+    # Generate actual PDF
+    pdf_bytes = generate_branded_pdf(input.name, input.type, input.company or "", input.industry or "", input.lead_name or "")
+    # Save to disk
+    pdf_path = PDF_DIR / filename
+    pdf_path.write_bytes(pdf_bytes)
+    size_kb = round(len(pdf_bytes) / 1024, 1)
+    # Count pages (approximate)
+    page_count = max(1, pdf_bytes.count(b'/Type /Page') - pdf_bytes.count(b'/Type /Pages'))
+    if page_count < 1:
+        page_count = 1
     pdf_doc = {
-        "id": str(uuid.uuid4()),
-        "name": input.name,
-        "type": input.type,
-        "status": "ready",
-        "pages": random.randint(1, 30),
-        "size_kb": round(random.uniform(0.1, 2.0), 1),
-        "filename": f"{uuid.uuid4()}.pdf",
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "created_by": user["email"],
+        "id": pdf_id, "name": input.name, "type": input.type, "status": "ready",
+        "pages": page_count, "size_kb": size_kb, "filename": filename,
+        "created_at": datetime.now(timezone.utc).isoformat(), "created_by": user["email"],
         "tags": input.tags if input.tags else [input.type, input.industry],
-        "lead_name": input.lead_name,
-        "company": input.company,
-        "industry": input.industry
+        "lead_name": input.lead_name, "company": input.company, "industry": input.industry
     }
     await db.pdfs.insert_one(pdf_doc)
     pdf_doc.pop("_id", None)
     return pdf_doc
 
+@api_router.get("/pdfs/{pdf_id}/download")
+async def download_pdf(pdf_id: str, request: Request):
+    await get_current_user(request)
+    pdf_doc = await db.pdfs.find_one({"id": pdf_id}, {"_id": 0})
+    if not pdf_doc:
+        raise HTTPException(status_code=404, detail="PDF not found")
+    pdf_path = PDF_DIR / pdf_doc["filename"]
+    if pdf_path.exists():
+        pdf_bytes = pdf_path.read_bytes()
+    else:
+        # Regenerate if file missing
+        pdf_bytes = generate_branded_pdf(pdf_doc["name"], pdf_doc["type"], pdf_doc.get("company", ""), pdf_doc.get("industry", ""), pdf_doc.get("lead_name", ""))
+        pdf_path.write_bytes(pdf_bytes)
+    return StreamingResponse(
+        io.BytesIO(pdf_bytes),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename={pdf_doc['name'].replace(' ', '_')}.pdf"}
+    )
+
 @api_router.delete("/pdfs/{pdf_id}")
 async def delete_pdf(pdf_id: str, request: Request):
     await get_current_user(request)
+    pdf_doc = await db.pdfs.find_one({"id": pdf_id})
+    if pdf_doc:
+        pdf_path = PDF_DIR / pdf_doc.get("filename", "")
+        if pdf_path.exists():
+            pdf_path.unlink()
     await db.pdfs.delete_one({"id": pdf_id})
     return {"message": "PDF deleted"}
 
-# ─── Analytics Routes ───
+# ═══════════════════════════════════════════
+# Analytics Routes
+# ═══════════════════════════════════════════
 @api_router.get("/analytics/overview")
 async def get_analytics_overview(request: Request):
     await get_current_user(request)
@@ -464,32 +895,19 @@ async def get_analytics_overview(request: Request):
     converted = await db.leads.count_documents({"status": "converted"})
     qualified = await db.leads.count_documents({"status": "qualified"})
     conversion_rate = round((converted / total_leads * 100) if total_leads > 0 else 0, 1)
-    # Channel stats
     channels = {}
     for ch in ["email", "linkedin", "whatsapp", "phone"]:
         sent = await db.outreach.count_documents({"channel": ch})
         responded = await db.outreach.count_documents({"channel": ch, "response": {"$ne": None}})
         rate = round((responded / sent * 100) if sent > 0 else 0, 1)
         channels[ch] = {"sent": sent, "response_rate": rate}
-    # Industry stats
     industries = await db.leads.aggregate([
         {"$group": {"_id": "$industry", "leads": {"$sum": 1}, "converted": {"$sum": {"$cond": [{"$eq": ["$status", "converted"]}, 1, 0]}}}},
         {"$project": {"name": "$_id", "leads": 1, "converted": 1, "rate": {"$cond": [{"$gt": ["$leads", 0]}, {"$multiply": [{"$divide": ["$converted", "$leads"]}, 100]}, 0]}, "_id": 0}}
     ]).to_list(100)
-    # Engagement rate
     engaged = await db.leads.count_documents({"status": {"$in": ["engaged", "qualified", "converted"]}})
     engagement_rate = round((engaged / total_leads * 100) if total_leads > 0 else 0, 1)
-    return {
-        "total_leads": total_leads,
-        "total_emails": total_emails,
-        "total_outreach": total_outreach,
-        "converted": converted,
-        "qualified": qualified,
-        "conversion_rate": conversion_rate,
-        "engagement_rate": engagement_rate,
-        "channel_stats": channels,
-        "industry_stats": industries
-    }
+    return {"total_leads": total_leads, "total_emails": total_emails, "total_outreach": total_outreach, "converted": converted, "qualified": qualified, "conversion_rate": conversion_rate, "engagement_rate": engagement_rate, "channel_stats": channels, "industry_stats": industries}
 
 @api_router.get("/analytics/trends")
 async def get_analytics_trends(request: Request):
@@ -498,13 +916,7 @@ async def get_analytics_trends(request: Request):
     base = datetime.now(timezone.utc) - timedelta(days=30)
     for i in range(30):
         d = base + timedelta(days=i)
-        trends.append({
-            "date": d.strftime("%Y-%m-%d"),
-            "leads": random.randint(0, 15),
-            "outreach": random.randint(0, 30),
-            "conversions": random.randint(0, 5),
-            "engagement": random.randint(30, 95)
-        })
+        trends.append({"date": d.strftime("%Y-%m-%d"), "leads": random.randint(0, 15), "outreach": random.randint(0, 30), "conversions": random.randint(0, 5), "engagement": random.randint(30, 95)})
     return trends
 
 @api_router.get("/analytics/predictions")
@@ -518,15 +930,22 @@ async def get_analytics_predictions(request: Request):
         rate = round(base_rate + i * random.uniform(1.5, 3.5), 1)
         leads = 22 + i * random.randint(2, 5)
         conf = max(60, 90 - i * 5)
-        predictions.append({
-            "month": month.strftime("%b %Y"),
-            "predicted_conversion": rate,
-            "predicted_leads": leads,
-            "confidence": conf
-        })
+        predictions.append({"month": month.strftime("%b %Y"), "predicted_conversion": rate, "predicted_leads": leads, "confidence": conf})
     return predictions
 
-# ─── Seed Data ───
+# ═══════════════════════════════════════════
+# Email Status Check
+# ═══════════════════════════════════════════
+@api_router.get("/email-config/status")
+async def get_email_config_status(request: Request):
+    await get_current_user(request)
+    key = os.environ.get("SENDGRID_API_KEY", "")
+    has_key = bool(key and key != "your_sendgrid_api_key_here")
+    return {"sendgrid_configured": has_key, "mode": "live" if has_key else "simulation", "sender_email": os.environ.get("SENDER_EMAIL", "noreply@nextcore.agent")}
+
+# ═══════════════════════════════════════════
+# Seed Data
+# ═══════════════════════════════════════════
 SEED_LEADS = [
     {"name": "Sarah Chen", "email": "sarah.chen@proptech.io", "company": "PropTech Ventures", "industry": "Real Estate", "phone": "+1-555-0101", "linkedin_url": "linkedin.com/in/sarah-chen", "status": "contacted", "score": 35},
     {"name": "Marcus Webb", "email": "marcus@cloudstack.dev", "company": "CloudStack Dev", "industry": "Software B2B", "phone": "+1-555-0102", "linkedin_url": "linkedin.com/in/marcus-webb", "status": "new", "score": 11},
@@ -553,7 +972,6 @@ SEED_LEADS = [
 ]
 
 async def seed_data():
-    # Seed admin
     admin_email = os.environ.get("ADMIN_EMAIL", "admin@nextcore.com")
     admin_password = os.environ.get("ADMIN_PASSWORD", "admin123")
     existing = await db.users.find_one({"email": admin_email})
@@ -561,112 +979,61 @@ async def seed_data():
         await db.users.insert_one({"email": admin_email, "password_hash": hash_password(admin_password), "name": "Admin", "role": "admin", "created_at": datetime.now(timezone.utc)})
     elif not verify_password(admin_password, existing["password_hash"]):
         await db.users.update_one({"email": admin_email}, {"$set": {"password_hash": hash_password(admin_password)}})
-    # Seed leads
+
     existing_leads = await db.leads.count_documents({})
     if existing_leads == 0:
-        for lead_data in SEED_LEADS:
-            lead_doc = {**lead_data, "id": str(uuid.uuid4()), "created_at": (datetime.now(timezone.utc) - timedelta(days=random.randint(1, 45))).isoformat(), "created_by": admin_email, "outreach_history": [], "email_tracking": {"status": "none", "opens": 0, "clicks": 0, "replies": 0}}
-            await db.leads.insert_one(lead_doc)
+        for ld in SEED_LEADS:
+            doc = {**ld, "id": str(uuid.uuid4()), "created_at": (datetime.now(timezone.utc) - timedelta(days=random.randint(1, 45))).isoformat(), "created_by": admin_email, "outreach_history": [], "email_tracking": {"status": "none", "opens": 0, "clicks": 0, "replies": 0}}
+            await db.leads.insert_one(doc)
         logger.info("Seeded 22 leads")
-        # Seed outreach for each lead with varied channels
         leads = await db.leads.find({}, {"_id": 0}).to_list(100)
-        channels = ["email", "linkedin", "whatsapp", "phone"]
         for lead in leads:
-            num_outreach = random.randint(1, 4)
-            for _ in range(num_outreach):
-                ch = random.choice(channels)
-                responses = [None, "Interested, let's schedule a call", "Thanks for reaching out", "Not interested at this time"]
-                resp = random.choice(responses) if random.random() > 0.5 else None
-                outreach_doc = {
-                    "id": str(uuid.uuid4()),
-                    "lead_id": lead["id"],
-                    "channel": ch,
-                    "message": f"Hi {lead['name'].split()[0]}, I'd love to discuss how Nextcore can help {lead['company']}...",
-                    "subject": f"Partnership Opportunity - {lead['company']}" if ch == "email" else "",
-                    "status": "sent" if not resp else ("replied" if resp else "sent"),
-                    "sent_at": (datetime.now(timezone.utc) - timedelta(days=random.randint(0, 14))).isoformat(),
-                    "sent_by": admin_email,
-                    "response": resp,
-                    "response_at": (datetime.now(timezone.utc) - timedelta(days=random.randint(0, 7))).isoformat() if resp else None
-                }
-                await db.outreach.insert_one(outreach_doc)
-                # Create email tracking for email outreach
+            for _ in range(random.randint(1, 4)):
+                ch = random.choice(["email", "linkedin", "whatsapp", "phone"])
+                resp = random.choice([None, "Interested, let's schedule a call", "Thanks for reaching out", None])
+                o = {"id": str(uuid.uuid4()), "lead_id": lead["id"], "channel": ch, "message": f"Hi {lead['name'].split()[0]}, I'd love to discuss how Nextcore can help {lead['company']}...", "subject": f"Partnership Opportunity - {lead['company']}" if ch == "email" else "", "status": "replied" if resp else "sent", "sent_at": (datetime.now(timezone.utc) - timedelta(days=random.randint(0, 14))).isoformat(), "sent_by": admin_email, "response": resp, "response_at": (datetime.now(timezone.utc) - timedelta(days=random.randint(0, 7))).isoformat() if resp else None}
+                await db.outreach.insert_one(o)
                 if ch == "email":
-                    statuses = ["sent", "delivered", "opened"]
-                    st = random.choice(statuses)
-                    opens = random.randint(0, 3) if st in ["opened"] else 0
-                    score = 35 if opens > 0 else 0
-                    email_doc = {
-                        "id": str(uuid.uuid4()),
-                        "lead_id": lead["id"],
-                        "subject": f"Partnership Opportunity - {lead['company']}",
-                        "body": f"<p>Hi {lead['name'].split()[0]}, I'd love to discuss...</p>",
-                        "to_email": lead["email"],
-                        "status": st,
-                        "opens": opens,
-                        "clicks": 0,
-                        "replies": 0,
-                        "score": score,
-                        "sent_at": (datetime.now(timezone.utc) - timedelta(days=random.randint(0, 14))).isoformat(),
-                        "sent_by": admin_email
-                    }
-                    await db.emails.insert_one(email_doc)
-        logger.info("Seeded outreach and email tracking data")
-    # Seed templates
-    existing_templates = await db.email_templates.count_documents({})
-    if existing_templates == 0:
-        templates = [
+                    st = random.choice(["sent", "delivered", "opened"])
+                    opens = random.randint(0, 3) if st == "opened" else 0
+                    await db.emails.insert_one({"id": str(uuid.uuid4()), "lead_id": lead["id"], "subject": f"Partnership Opportunity - {lead['company']}", "body": f"<p>Hi {lead['name'].split()[0]}, I'd love to discuss...</p>", "to_email": lead["email"], "status": st, "opens": opens, "clicks": 0, "replies": 0, "score": 35 if opens > 0 else 0, "sent_at": (datetime.now(timezone.utc) - timedelta(days=random.randint(0, 14))).isoformat(), "sent_by": admin_email})
+        logger.info("Seeded outreach and email tracking")
+
+    if await db.email_templates.count_documents({}) == 0:
+        for t in [
             {"id": str(uuid.uuid4()), "name": "Advanced Template", "subject": "Check this out", "blocks": [{"type": "header", "text": "Welcome", "subtitle": "Hello World"}, {"type": "two_column", "left_content": "Left side", "right_content": "Right side"}, {"type": "social_links", "links": [{"platform": "linkedin", "url": "https://li.com"}, {"platform": "twitter", "url": "https://tw.com"}]}, {"type": "video_embed", "thumbnail_url": "https://img.com/thumb.jpg", "video_url": "https://youtube.com/watch"}, {"type": "footer", "text": "Nextcore Agent"}], "industry": "general", "created_at": datetime.now(timezone.utc).isoformat(), "updated_at": datetime.now(timezone.utc).isoformat(), "created_by": admin_email},
             {"id": str(uuid.uuid4()), "name": "Welcome Email", "subject": "Welcome to {{company}}", "blocks": [{"type": "header", "text": "Welcome!", "subtitle": "We're glad you're here"}, {"type": "text", "content": "Thank you for joining us..."}, {"type": "button", "text": "Get Started", "url": "#"}, {"type": "footer", "text": "Nextcore Agent"}], "industry": "general", "created_at": datetime.now(timezone.utc).isoformat(), "updated_at": datetime.now(timezone.utc).isoformat(), "created_by": admin_email}
-        ]
-        for t in templates:
+        ]:
             await db.email_templates.insert_one(t)
         logger.info("Seeded email templates")
-    # Seed content
-    existing_content = await db.content.count_documents({})
-    if existing_content == 0:
-        contents = [
-            {"id": str(uuid.uuid4()), "type": "post", "prompt": "Write a one-sentence LinkedIn post for a B2B SaaS launch", "content": "Excited to announce that our team has officially launched [Product Name]\u2014a platform that helps enterprise teams cut manual workflows by up to 60% and get back to what actually moves the needle. #SaaS #B2B #ProductLaunch #EnterpriseAutomation #DigitalTransformation #TechInnovation", "industry": "Software B2B", "created_at": datetime.now(timezone.utc).isoformat(), "created_by": admin_email, "status": "draft", "scheduled_at": None, "platform": None},
-            {"id": str(uuid.uuid4()), "type": "script", "prompt": "Create a script for Real Estate", "content": "Opening: 'In today's competitive real estate market, reaching the right prospects at the right time is everything...' Body: Highlight 3 key benefits. CTA: Book a demo.", "industry": "Real Estate", "created_at": (datetime.now(timezone.utc) - timedelta(days=3)).isoformat(), "created_by": admin_email, "status": "published", "scheduled_at": None, "platform": None},
-            {"id": str(uuid.uuid4()), "type": "post", "prompt": "Create a post for Software B2B", "content": "Unlock the future of B2B engagement with AI-driven outreach. Our multi-channel approach connects you across LinkedIn, email, and more. #B2BSales #AIMarketing", "industry": "Software B2B", "created_at": (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(), "created_by": admin_email, "status": "draft", "scheduled_at": None, "platform": None},
-            {"id": str(uuid.uuid4()), "type": "video_prompt", "prompt": "Create a video_prompt for Healthcare", "content": "Scene 1: Modern hospital lobby, soft lighting. Scene 2: Doctor reviewing analytics on tablet. Scene 3: Patient satisfaction scores rising. Narration: 'HealthBridge transforms patient engagement...'", "industry": "Healthcare", "created_at": (datetime.now(timezone.utc) - timedelta(days=15)).isoformat(), "created_by": admin_email, "status": "draft", "scheduled_at": None, "platform": None}
-        ]
-        for c in contents:
+
+    if await db.content.count_documents({}) == 0:
+        for c in [
+            {"id": str(uuid.uuid4()), "type": "post", "prompt": "Write a one-sentence LinkedIn post for a B2B SaaS launch", "content": "Excited to announce that our team has officially launched [Product Name]\u2014a platform that helps enterprise teams cut manual workflows by up to 60%. #SaaS #B2B #ProductLaunch", "industry": "Software B2B", "created_at": datetime.now(timezone.utc).isoformat(), "created_by": admin_email, "status": "draft", "scheduled_at": None, "platform": None},
+            {"id": str(uuid.uuid4()), "type": "script", "prompt": "Create a script for Real Estate", "content": "Opening: 'In today's competitive real estate market...' Body: Highlight 3 key benefits. CTA: Book a demo.", "industry": "Real Estate", "created_at": (datetime.now(timezone.utc) - timedelta(days=3)).isoformat(), "created_by": admin_email, "status": "published", "scheduled_at": None, "platform": None},
+            {"id": str(uuid.uuid4()), "type": "post", "prompt": "Create a post for Software B2B", "content": "Unlock the future of B2B engagement with AI-driven outreach. #B2BSales #AIMarketing", "industry": "Software B2B", "created_at": (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(), "created_by": admin_email, "status": "draft", "scheduled_at": None, "platform": None},
+            {"id": str(uuid.uuid4()), "type": "video_prompt", "prompt": "Create a video_prompt for Healthcare", "content": "Scene 1: Modern hospital lobby. Scene 2: Doctor on tablet. Scene 3: Scores rising. Narration: 'HealthBridge transforms...'", "industry": "Healthcare", "created_at": (datetime.now(timezone.utc) - timedelta(days=15)).isoformat(), "created_by": admin_email, "status": "draft", "scheduled_at": None, "platform": None}
+        ]:
             await db.content.insert_one(c)
         logger.info("Seeded content")
-    # Seed PDFs
-    existing_pdfs = await db.pdfs.count_documents({})
-    if existing_pdfs == 0:
-        pdf_data = [
-            {"name": "Test Report", "type": "report", "pages": 1, "size_kb": 1.9, "tags": ["report", "Software B2B"], "company": "TestCo", "industry": "Software B2B"},
-            {"name": "Invoice #2024-001", "type": "contract", "pages": 20, "size_kb": 1.6, "tags": ["finance", "operations"], "company": "", "industry": ""},
-            {"name": "Service Agreement - MedCore", "type": "contract", "pages": 23, "size_kb": 1.8, "tags": ["operations", "sales"], "company": "MedCore Health", "industry": "Healthcare"},
-            {"name": "ROI Report - E-Learning", "type": "contract", "pages": 25, "size_kb": 1.8, "tags": ["finance"], "company": "", "industry": "E-Learning"},
-            {"name": "Campaign Brief - AdNova", "type": "contract", "pages": 8, "size_kb": 0.4, "tags": ["sales", "marketing"], "company": "AdNova Media", "industry": "Ad Tech"},
-            {"name": "Market Analysis - Logistics", "type": "contract", "pages": 11, "size_kb": 1.9, "tags": ["legal", "operations"], "company": "", "industry": "Logistics"},
-            {"name": "Q4 Performance Review", "type": "report", "pages": 15, "size_kb": 1.2, "tags": ["analytics", "quarterly"], "company": "SwiftLog", "industry": "Logistics"},
-            {"name": "Partnership Proposal - CloudStack", "type": "proposal", "pages": 8, "size_kb": 0.8, "tags": ["partnership", "proposal"], "company": "CloudStack Dev", "industry": "Software B2B"},
-            {"name": "Healthcare Compliance Guide", "type": "report", "pages": 32, "size_kb": 2.1, "tags": ["compliance", "healthcare"], "company": "HealthBridge", "industry": "Healthcare"}
-        ]
-        for i, p in enumerate(pdf_data):
-            doc = {
-                "id": str(uuid.uuid4()),
-                "name": p["name"],
-                "type": p["type"],
-                "status": "ready",
-                "pages": p["pages"],
-                "size_kb": p["size_kb"],
-                "filename": f"{uuid.uuid4()}.pdf",
-                "created_at": (datetime.now(timezone.utc) - timedelta(days=i * 3)).isoformat(),
-                "created_by": admin_email,
-                "tags": p["tags"],
-                "lead_name": "",
-                "company": p["company"],
-                "industry": p["industry"]
-            }
-            await db.pdfs.insert_one(doc)
-        logger.info("Seeded PDFs")
-    # Write test credentials
+
+    if await db.pdfs.count_documents({}) == 0:
+        for i, p in enumerate([
+            {"name": "Test Report", "type": "report", "tags": ["report", "Software B2B"], "company": "TestCo", "industry": "Software B2B"},
+            {"name": "Invoice #2024-001", "type": "invoice", "tags": ["finance", "operations"], "company": "", "industry": ""},
+            {"name": "Service Agreement - MedCore", "type": "contract", "tags": ["operations", "sales"], "company": "MedCore Health", "industry": "Healthcare"},
+            {"name": "ROI Report - E-Learning", "type": "report", "tags": ["finance"], "company": "", "industry": "E-Learning"},
+            {"name": "Campaign Brief - AdNova", "type": "proposal", "tags": ["sales", "marketing"], "company": "AdNova Media", "industry": "Ad Tech"},
+            {"name": "Market Analysis - Logistics", "type": "report", "tags": ["legal", "operations"], "company": "", "industry": "Logistics"},
+        ]):
+            pdf_id = str(uuid.uuid4())
+            filename = f"{pdf_id}.pdf"
+            pdf_bytes = generate_branded_pdf(p["name"], p["type"], p.get("company", ""), p.get("industry", ""), "")
+            (PDF_DIR / filename).write_bytes(pdf_bytes)
+            size_kb = round(len(pdf_bytes) / 1024, 1)
+            await db.pdfs.insert_one({"id": pdf_id, "name": p["name"], "type": p["type"], "status": "ready", "pages": 1, "size_kb": size_kb, "filename": filename, "created_at": (datetime.now(timezone.utc) - timedelta(days=i * 3)).isoformat(), "created_by": admin_email, "tags": p["tags"], "lead_name": "", "company": p.get("company", ""), "industry": p.get("industry", "")})
+        logger.info("Seeded PDFs with actual files")
+
     cred_path = Path("/app/memory/test_credentials.md")
     cred_path.parent.mkdir(parents=True, exist_ok=True)
     cred_path.write_text(f"# Test Credentials\n\n## Admin\n- Email: {admin_email}\n- Password: {admin_password}\n- Role: admin\n\n## Auth Endpoints\n- POST /api/auth/register\n- POST /api/auth/login\n- GET /api/auth/me\n- POST /api/auth/logout\n")
@@ -675,7 +1042,7 @@ async def seed_data():
 async def startup():
     await db.users.create_index("email", unique=True)
     await seed_data()
-    logger.info("Nextcore Agent API started")
+    logger.info("Nextcore Agent API started with all features")
 
 @app.on_event("shutdown")
 async def shutdown_db_client():

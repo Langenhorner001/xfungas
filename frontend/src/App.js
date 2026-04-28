@@ -15,6 +15,7 @@ import PdfTools from './pages/PdfTools';
 import Settings from './pages/Settings';
 import Campaigns from './pages/Campaigns';
 import ABTesting from './pages/ABTesting';
+import Workspaces from './pages/Workspaces';
 import './index.css';
 
 function ProtectedRoute({ children }) {
@@ -50,6 +51,7 @@ function App() {
           <Route path="/settings" element={<ProtectedRoute><Settings /></ProtectedRoute>} />
           <Route path="/campaigns" element={<ProtectedRoute><Campaigns /></ProtectedRoute>} />
           <Route path="/ab-testing" element={<ProtectedRoute><ABTesting /></ProtectedRoute>} />
+          <Route path="/workspaces" element={<ProtectedRoute><Workspaces /></ProtectedRoute>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </AuthProvider>

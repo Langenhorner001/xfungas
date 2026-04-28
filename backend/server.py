@@ -442,6 +442,14 @@ class ABTestCreate(BaseModel):
     channel: Optional[str] = "email"
     winner_metric: Optional[str] = "open_rate"  # open_rate or click_rate
 
+class WorkspaceCreate(BaseModel):
+    name: str
+    description: Optional[str] = ""
+
+class WorkspaceInvite(BaseModel):
+    email: str
+    role: Optional[str] = "user"
+
 # ═══════════════════════════════════════════
 # WebSocket Endpoint
 # ═══════════════════════════════════════════
@@ -1321,6 +1329,214 @@ async def delete_ab_test(test_id: str, request: Request):
     return {"message": "A/B test deleted"}
 
 # ═══════════════════════════════════════════
+# Workspace / Multi-Tenant Routes
+# ═══════════════════════════════════════════
+@api_router.get("/workspaces")
+async def list_workspaces(request: Request):
+    user = await get_current_user(request)
+    # Return workspaces where user is a member
+    workspaces = await db.workspaces.find({"members.user_id": user["_id"]}, {"_id": 0}).to_list(100)
+    return workspaces
+
+@api_router.post("/workspaces")
+async def create_workspace(input: WorkspaceCreate, request: Request):
+    user = await get_current_user(request)
+    ws_doc = {
+        "id": str(uuid.uuid4()),
+        "name": input.name,
+        "description": input.description,
+        "owner_id": user["_id"],
+        "owner_email": user["email"],
+        "members": [{"user_id": user["_id"], "email": user["email"], "name": user.get("name", ""), "role": "owner", "joined_at": datetime.now(timezone.utc).isoformat()}],
+        "stats": {"leads": 0, "campaigns": 0, "outreach": 0},
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    await db.workspaces.insert_one(ws_doc)
+    ws_doc.pop("_id", None)
+    # Set user's active workspace
+    await db.users.update_one({"_id": ObjectId(user["_id"])}, {"$set": {"active_workspace": ws_doc["id"]}})
+    return ws_doc
+
+@api_router.get("/workspaces/{ws_id}")
+async def get_workspace(ws_id: str, request: Request):
+    user = await get_current_user(request)
+    ws = await db.workspaces.find_one({"id": ws_id, "members.user_id": user["_id"]}, {"_id": 0})
+    if not ws:
+        raise HTTPException(status_code=404, detail="Workspace not found or access denied")
+    # Compute live stats
+    ws["stats"] = {
+        "leads": await db.leads.count_documents({"workspace_id": ws_id}),
+        "campaigns": await db.campaigns.count_documents({"workspace_id": ws_id}),
+        "outreach": await db.outreach.count_documents({"workspace_id": ws_id}),
+        "members": len(ws.get("members", []))
+    }
+    return ws
+
+@api_router.post("/workspaces/{ws_id}/invite")
+async def invite_to_workspace(ws_id: str, input: WorkspaceInvite, request: Request):
+    user = await get_current_user(request)
+    ws = await db.workspaces.find_one({"id": ws_id})
+    if not ws:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+    # Check if user is owner or admin
+    is_owner = ws["owner_id"] == user["_id"]
+    member_entry = next((m for m in ws.get("members", []) if m["user_id"] == user["_id"]), None)
+    if not is_owner and (not member_entry or member_entry.get("role") not in ["owner", "admin"]):
+        raise HTTPException(status_code=403, detail="Only workspace owners/admins can invite")
+    # Check if already member
+    for m in ws.get("members", []):
+        if m["email"] == input.email:
+            raise HTTPException(status_code=400, detail="User already a member")
+    # Find user by email
+    invitee = await db.users.find_one({"email": input.email.lower().strip()})
+    if not invitee:
+        raise HTTPException(status_code=404, detail="User not found. They must register first.")
+    new_member = {"user_id": str(invitee["_id"]), "email": invitee["email"], "name": invitee.get("name", ""), "role": input.role, "joined_at": datetime.now(timezone.utc).isoformat()}
+    await db.workspaces.update_one({"id": ws_id}, {"$push": {"members": new_member}})
+    await notifier.broadcast({"type": "workspace_invite", "message": f"{invitee.get('name', invitee['email'])} was invited to workspace '{ws['name']}'", "by": user["email"]})
+    return {"message": f"Invited {input.email} as {input.role}"}
+
+@api_router.delete("/workspaces/{ws_id}/members/{member_id}")
+async def remove_workspace_member(ws_id: str, member_id: str, request: Request):
+    user = await get_current_user(request)
+    ws = await db.workspaces.find_one({"id": ws_id})
+    if not ws or ws["owner_id"] != user["_id"]:
+        raise HTTPException(status_code=403, detail="Only workspace owner can remove members")
+    if member_id == user["_id"]:
+        raise HTTPException(status_code=400, detail="Cannot remove yourself")
+    await db.workspaces.update_one({"id": ws_id}, {"$pull": {"members": {"user_id": member_id}}})
+    return {"message": "Member removed"}
+
+@api_router.put("/workspaces/{ws_id}/members/{member_id}/role")
+async def update_workspace_member_role(ws_id: str, member_id: str, request: Request):
+    user = await get_current_user(request)
+    body = await request.json()
+    new_role = body.get("role")
+    if new_role not in ["admin", "manager", "user"]:
+        raise HTTPException(status_code=400, detail="Invalid role")
+    ws = await db.workspaces.find_one({"id": ws_id})
+    if not ws or ws["owner_id"] != user["_id"]:
+        raise HTTPException(status_code=403, detail="Only workspace owner can change roles")
+    await db.workspaces.update_one({"id": ws_id, "members.user_id": member_id}, {"$set": {"members.$.role": new_role}})
+    return {"message": f"Role updated to {new_role}"}
+
+@api_router.put("/workspaces/{ws_id}")
+async def update_workspace(ws_id: str, request: Request):
+    user = await get_current_user(request)
+    ws = await db.workspaces.find_one({"id": ws_id})
+    if not ws or ws["owner_id"] != user["_id"]:
+        raise HTTPException(status_code=403, detail="Only owner can edit workspace")
+    body = await request.json()
+    updates = {}
+    if "name" in body:
+        updates["name"] = body["name"]
+    if "description" in body:
+        updates["description"] = body["description"]
+    if updates:
+        await db.workspaces.update_one({"id": ws_id}, {"$set": updates})
+    return {"message": "Workspace updated"}
+
+@api_router.delete("/workspaces/{ws_id}")
+async def delete_workspace(ws_id: str, request: Request):
+    user = await get_current_user(request)
+    ws = await db.workspaces.find_one({"id": ws_id})
+    if not ws or ws["owner_id"] != user["_id"]:
+        raise HTTPException(status_code=403, detail="Only owner can delete workspace")
+    await db.workspaces.delete_one({"id": ws_id})
+    return {"message": "Workspace deleted"}
+
+@api_router.post("/workspaces/{ws_id}/switch")
+async def switch_workspace(ws_id: str, request: Request):
+    user = await get_current_user(request)
+    ws = await db.workspaces.find_one({"id": ws_id, "members.user_id": user["_id"]})
+    if not ws:
+        raise HTTPException(status_code=404, detail="Workspace not found or access denied")
+    await db.users.update_one({"_id": ObjectId(user["_id"])}, {"$set": {"active_workspace": ws_id}})
+    return {"message": f"Switched to workspace '{ws['name']}'", "workspace_id": ws_id}
+
+# ═══════════════════════════════════════════
+# Campaign Scheduler (Background Task)
+# ═══════════════════════════════════════════
+scheduler_running = False
+
+async def campaign_scheduler():
+    """Background task that auto-executes campaign steps when next_send_at has passed."""
+    global scheduler_running
+    scheduler_running = True
+    logger.info("Campaign scheduler started")
+    while scheduler_running:
+        try:
+            now = datetime.now(timezone.utc).isoformat()
+            # Find enrollments ready to execute
+            pending = await db.campaign_enrollments.find({
+                "status": "active",
+                "next_send_at": {"$lte": now}
+            }, {"_id": 0}).to_list(100)
+
+            for enrollment in pending:
+                campaign = await db.campaigns.find_one({"id": enrollment["campaign_id"]}, {"_id": 0})
+                if not campaign or campaign.get("status") != "active":
+                    continue
+                step_idx = enrollment.get("current_step", 0)
+                if step_idx >= len(campaign.get("steps", [])):
+                    await db.campaign_enrollments.update_one({"id": enrollment["id"]}, {"$set": {"status": "completed"}})
+                    continue
+                step = campaign["steps"][step_idx]
+                lead = await db.leads.find_one({"id": enrollment["lead_id"]}, {"_id": 0})
+                if not lead:
+                    continue
+                # Personalize
+                message = step.get("message", "").replace("{{name}}", lead["name"].split()[0]).replace("{{company}}", lead.get("company", "")).replace("{{industry}}", lead.get("industry", ""))
+                subject = step.get("subject", "").replace("{{name}}", lead["name"].split()[0]).replace("{{company}}", lead.get("company", ""))
+                # Send
+                result = await send_email_sendgrid(lead.get("email", ""), subject, f"<div style='font-family:sans-serif;'><p>{message}</p><p style='color:#888;font-size:11px;'>Sent via Nextcore Agent</p></div>")
+                # Track outreach
+                await db.outreach.insert_one({
+                    "id": str(uuid.uuid4()), "lead_id": enrollment["lead_id"], "channel": step.get("channel", "email"),
+                    "message": message, "subject": subject, "status": "sent",
+                    "sent_at": datetime.now(timezone.utc).isoformat(), "sent_by": "scheduler",
+                    "response": None, "response_at": None, "campaign_id": enrollment["campaign_id"], "step": step_idx
+                })
+                if step.get("channel", "email") == "email":
+                    await db.emails.insert_one({
+                        "id": str(uuid.uuid4()), "lead_id": enrollment["lead_id"],
+                        "subject": subject, "body": f"<p>{message}</p>", "to_email": lead.get("email", ""),
+                        "status": "delivered" if result["status"] == "sent" else "sent",
+                        "opens": 0, "clicks": 0, "replies": 0, "score": 0,
+                        "sent_at": datetime.now(timezone.utc).isoformat(), "sent_by": "scheduler",
+                        "campaign_id": enrollment["campaign_id"]
+                    })
+                # Log
+                await db.campaign_executions.insert_one({
+                    "id": str(uuid.uuid4()), "campaign_id": enrollment["campaign_id"],
+                    "lead_id": enrollment["lead_id"], "lead_name": lead["name"],
+                    "step": step_idx, "subject": subject, "status": result["status"],
+                    "executed_at": datetime.now(timezone.utc).isoformat(), "auto": True
+                })
+                # Advance
+                next_step = step_idx + 1
+                next_day = campaign["steps"][next_step]["day"] if next_step < len(campaign["steps"]) else None
+                next_send = (datetime.now(timezone.utc) + timedelta(days=next_day - step["day"])).isoformat() if next_day else None
+                await db.campaign_enrollments.update_one({"id": enrollment["id"]}, {"$set": {
+                    "current_step": next_step,
+                    "status": "completed" if next_step >= len(campaign["steps"]) else "active",
+                    "next_send_at": next_send
+                }})
+                await db.campaigns.update_one({"id": enrollment["campaign_id"]}, {"$inc": {"stats.total_sent": 1}})
+                logger.info(f"[SCHEDULER] Auto-sent step {step_idx} to {lead['name']} for campaign '{campaign['name']}'")
+                await notifier.broadcast({"type": "campaign_auto", "message": f"Auto-sent: Step {step_idx+1} to {lead['name']}", "campaign": campaign["name"], "auto": True})
+        except Exception as e:
+            logger.error(f"Scheduler error: {e}")
+        await asyncio.sleep(60)  # Check every minute
+
+@api_router.get("/scheduler/status")
+async def get_scheduler_status(request: Request):
+    await get_current_user(request)
+    pending = await db.campaign_enrollments.count_documents({"status": "active"})
+    active_campaigns = await db.campaigns.count_documents({"status": "active"})
+    return {"running": scheduler_running, "pending_enrollments": pending, "active_campaigns": active_campaigns}
+
+# ═══════════════════════════════════════════
 # Seed Data
 # ═══════════════════════════════════════════
 SEED_LEADS = [
@@ -1424,6 +1640,30 @@ async def seed_data():
 async def startup():
     await db.users.create_index("email", unique=True)
     await seed_data()
+    # Seed default workspace
+    if await db.workspaces.count_documents({}) == 0:
+        admin = await db.users.find_one({"email": os.environ.get("ADMIN_EMAIL", "admin@nextcore.com")})
+        if admin:
+            ws_doc = {
+                "id": str(uuid.uuid4()), "name": "Default Workspace", "description": "Main workspace for Nextcore Agent",
+                "owner_id": str(admin["_id"]), "owner_email": admin["email"],
+                "members": [
+                    {"user_id": str(admin["_id"]), "email": admin["email"], "name": admin.get("name", "Admin"), "role": "owner", "joined_at": datetime.now(timezone.utc).isoformat()}
+                ],
+                "stats": {"leads": 0, "campaigns": 0, "outreach": 0},
+                "created_at": datetime.now(timezone.utc).isoformat()
+            }
+            # Add manager to default workspace
+            mgr = await db.users.find_one({"email": "manager@nextcore.com"})
+            if mgr:
+                ws_doc["members"].append({"user_id": str(mgr["_id"]), "email": mgr["email"], "name": mgr.get("name", "Manager"), "role": "manager", "joined_at": datetime.now(timezone.utc).isoformat()})
+            await db.workspaces.insert_one(ws_doc)
+            await db.users.update_one({"_id": admin["_id"]}, {"$set": {"active_workspace": ws_doc["id"]}})
+            if mgr:
+                await db.users.update_one({"_id": mgr["_id"]}, {"$set": {"active_workspace": ws_doc["id"]}})
+            logger.info("Seeded default workspace")
+    # Start campaign scheduler
+    asyncio.create_task(campaign_scheduler())
     logger.info("Nextcore Agent API started with all features")
 
 @app.on_event("shutdown")
